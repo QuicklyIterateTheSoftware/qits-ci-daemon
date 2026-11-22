@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import eu.wohlben.qits.cidaemon.protocol.ContinueFailed;
 import eu.wohlben.qits.cidaemon.protocol.InitFailed;
+import eu.wohlben.qits.cidaemon.protocol.InitProgress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -623,7 +624,227 @@ class MirrorWorktreeTest {
     assertFalse(worktree.processGroups());
   }
 
+  /** Every timed call the runner saw — the mirror's network commands — as (timeout, argv). */
+  private final List<List<Object>> timed = Collections.synchronizedList(new ArrayList<>());
+
+  /** {@link #runner()}, recording which calls came with a bound of their own. */
+  private CommandRunner timedRunner(CommandRunner inner) {
+    return new CommandRunner() {
+      @Override
+      public Result run(java.io.File dir, String... argv) {
+        return inner.run(dir, argv);
+      }
+
+      @Override
+      public Result run(long timeoutSeconds, java.io.File dir, Map<String, String> env,
+          String... argv) {
+        timed.add(List.of(timeoutSeconds, List.of(argv)));
+        return inner.run(dir, env, argv);
+      }
+    };
+  }
+
+  private static final List<String> LOW_SPEED =
+      List.of("-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=300");
+
+  @Test
+  void theMirrorsCloneAndFetchRunUnderTheMirrorSyncBoundWithStallDetectionBeforeTheSubcommand()
+      throws Exception {
+    Path sub = remote("sub", "sub content\n");
+    Path remote = remoteWithSubmodule("repo", sub, "libs/sub");
+    String sha = Git.sha(remote, "HEAD");
+    CommandRunner runner = timedRunner(runner());
+
+    assertTrue(worktree(remote, "r1", sha, runner, 1234, Duration.ofSeconds(10)).prepare().ready());
+    assertTrue(worktree(remote, "r2", sha, runner, 1234, Duration.ofSeconds(10)).prepare().ready());
+
+    synchronized (timed) {
+      List<List<String>> argvs = new ArrayList<>();
+      for (List<Object> call : timed) {
+        assertEquals(1234L, call.get(0), () -> "a mirror command under another bound: " + call);
+        @SuppressWarnings("unchecked")
+        List<String> argv = (List<String>) call.get(1);
+        argvs.add(argv);
+      }
+      Path mirror = tmp.resolve("cache/p1/repo.git");
+      Path subMirror = tmp.resolve("cache/p1/sub.git");
+      List<String> cloneHead = new ArrayList<>(List.of("git"));
+      cloneHead.addAll(LOW_SPEED);
+      cloneHead.addAll(List.of("clone", "--mirror", "--"));
+      List<String> fetch = new ArrayList<>(List.of("git", "-C", mirror.toString()));
+      fetch.addAll(LOW_SPEED);
+      fetch.addAll(List.of("fetch", "--prune", "origin"));
+      // The run's mirror cloned, the submodule's mirror cloned, then the second run's fetch: the
+      // options sit before the subcommand, where git reads them as configuration.
+      assertEquals(3, argvs.size(), argvs::toString);
+      assertEquals(cloneHead, argvs.get(0).subList(0, cloneHead.size()));
+      assertEquals(mirror.toString(), argvs.get(0).getLast());
+      assertEquals(cloneHead, argvs.get(1).subList(0, cloneHead.size()));
+      assertEquals(subMirror.toString(), argvs.get(1).getLast());
+      assertEquals(fetch, argvs.get(2));
+    }
+    // Every other git command keeps the runner's own bound: worktree add, submodule update, ...
+    assertEquals(0, timed.stream().filter(c -> c.toString().contains("worktree")).count());
+    assertEquals(
+        0, timed.stream().filter(c -> c.toString().contains("submodule, update")).count());
+    assertEquals(2, count("submodule", "update"), "one per run, both under the runner's bound");
+  }
+
+  @Test
+  void aContinuesFetchesRunUnderTheMirrorSyncBoundWithStallDetection() throws Exception {
+    Path remote = remote("repo", "first\n");
+    CommandRunner runner = timedRunner(runner());
+    MirrorWorktree worktree =
+        worktree(remote, "r1", Git.sha(remote, "HEAD"), runner, 99, Duration.ofSeconds(10));
+    assertTrue(worktree.prepare().ready());
+    String released = Git.push(tmp, remote, "released\n");
+    Git.run(remote, "tag", "v2", released);
+    timed.clear();
+
+    assertTrue(worktree.continueAt("v2", released, Map.of()).done());
+
+    synchronized (timed) {
+      assertEquals(1, timed.size(), timed::toString);
+      assertEquals(99L, timed.getFirst().get(0));
+      @SuppressWarnings("unchecked")
+      List<String> argv = (List<String>) timed.getFirst().get(1);
+      assertEquals(LOW_SPEED, argv.subList(3, 7));
+      assertEquals("fetch", argv.get(7));
+    }
+  }
+
+  @Test
+  void aStalledTransferIsNotRetriedAndItsDetailSaysItStalled() throws Exception {
+    Path remote = remote("repo", "first\n");
+    AtomicInteger clones = new AtomicInteger();
+    // What git prints when curl's low-speed bound ends a pack mid-transfer: the stall, and with it
+    // the "RPC failed" and "early EOF" that alone would read as a transient failure.
+    CommandRunner stalling =
+        (dir, argv) -> {
+          if (List.of(argv).contains("clone")) {
+            clones.incrementAndGet();
+            return new CommandRunner.Result(
+                128,
+                "Cloning into bare repository 'repo.git'...\n"
+                    + "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec"
+                    + " transferred the last 300 seconds\n"
+                    + "fatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n");
+          }
+          return runner().run(dir, argv);
+        };
+
+    MirrorWorktree.Preparation preparation =
+        worktree(remote, "r1", Git.sha(remote, "HEAD"), stalling).prepare();
+
+    assertEquals(InitFailed.Reason.CLONE_FAILED, preparation.failure());
+    assertEquals(1, clones.get(), "a stall was retried");
+    assertTrue(preparation.detail().contains("Operation too slow"), preparation::detail);
+    assertTrue(preparation.detail().contains("The transfer stalled"), preparation::detail);
+    assertTrue(MirrorWorktree.stalled(
+        "fatal: unable to access 'http://h/x.git/': Operation too slow. Less than 1000 bytes/sec"
+            + " transferred the last 300 seconds"));
+    assertFalse(MirrorWorktree.stalled("fatal: early EOF"));
+  }
+
+  @Test
+  void preparingReportsItsPhasesInOrderAndTheMirrorsPackBytesWhileItWaitsAndFetches()
+      throws Exception {
+    Path remote = remote("repo", "first\n");
+    assertTrue(worktree(remote, "r0", Git.sha(remote, "HEAD")).prepare().ready());
+    String pushed = Git.push(tmp, remote, "pushed later\n");
+    Path mirror = tmp.resolve("cache/p1/repo.git");
+    Path tmpPack = mirror.resolve("objects/pack/tmp_pack_fetching");
+    CountDownLatch fetchSeen = new CountDownLatch(1);
+    List<InitProgress> heard = Collections.synchronizedList(new ArrayList<>());
+    CommandRunner slowFetch =
+        timedRunner(
+            (dir, argv) -> {
+              if (List.of(argv).contains("fetch")) {
+                try {
+                  // A pack streaming in: written, grown, and gone before git itself runs.
+                  Files.write(tmpPack, new byte[2048]);
+                  fetchSeen.await(10, TimeUnit.SECONDS);
+                  Files.delete(tmpPack);
+                } catch (Exception e) {
+                  throw new IllegalStateException(e);
+                }
+              }
+              return runner().run(dir, argv);
+            });
+    MirrorWorktree worktree =
+        worktree(remote, "r1", pushed, slowFetch, 600, Duration.ofMillis(20));
+
+    CompletableFuture<MirrorWorktree.Preparation> preparing;
+    // Another container holds the mirror's lock and is fetching it: its pack is visible here.
+    try (GitLock held = GitLock.acquire(tmp.resolve("cache/p1/repo.lock"))) {
+      Files.write(mirror.resolve("objects/pack/tmp_pack_theirs"), new byte[512]);
+      preparing =
+          CompletableFuture.supplyAsync(
+              () ->
+                  worktree.prepare(
+                      snapshot -> {
+                        heard.add(snapshot);
+                        if (snapshot.phase() == InitProgress.Phase.MIRROR_FETCH
+                            && snapshot.bytes() == 2048) {
+                          fetchSeen.countDown();
+                        }
+                      }));
+      awaitHeard(heard, new InitProgress(InitProgress.Phase.LOCK_WAIT, 512));
+      Files.delete(mirror.resolve("objects/pack/tmp_pack_theirs"));
+    }
+    MirrorWorktree.Preparation preparation = preparing.get(30, TimeUnit.SECONDS);
+    int afterReturn = heard.size();
+    Thread.sleep(100);
+
+    assertTrue(preparation.ready(), preparation::toString);
+    assertTrue(fetchSeen.getCount() == 0, () -> "the fetch's pack was never reported: " + heard);
+    assertEquals(afterReturn, heard.size(), "a snapshot arrived after prepare() returned");
+    List<InitProgress.Phase> phases;
+    synchronized (heard) {
+      phases = heard.stream().map(InitProgress::phase).toList();
+    }
+    for (int i = 1; i < phases.size(); i++) {
+      assertTrue(
+          phases.get(i - 1).ordinal() <= phases.get(i).ordinal(), () -> "out of order: " + phases);
+    }
+  }
+
+  private static void awaitHeard(List<InitProgress> heard, InitProgress wanted)
+      throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (System.nanoTime() < deadline) {
+      if (heard.contains(wanted)) {
+        return;
+      }
+      Thread.sleep(5);
+    }
+    assertTrue(heard.contains(wanted), () -> "never heard " + wanted + "; heard " + heard);
+  }
+
   // --- harness ------------------------------------------------------------------------------------
+
+  private MirrorWorktree worktree(
+      Path remote,
+      String runId,
+      String sha,
+      CommandRunner runner,
+      long mirrorSyncTimeoutSeconds,
+      Duration progressInterval) {
+    return new MirrorWorktree(
+        tmp.resolve("cache"),
+        tmp.resolve("work"),
+        remote.toString(),
+        "p1",
+        repoName(remote),
+        "repo-id",
+        runId,
+        sha,
+        runner,
+        List.of(Duration.ZERO, Duration.ZERO),
+        MirrorWorktree.DEFAULT_STALE_AFTER,
+        mirrorSyncTimeoutSeconds,
+        progressInterval);
+  }
 
   private MirrorWorktree worktree(Path remote, String runId, String sha) {
     return worktree(remote, runId, sha, runner());

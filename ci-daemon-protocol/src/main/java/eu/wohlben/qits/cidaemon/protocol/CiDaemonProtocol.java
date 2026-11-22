@@ -11,7 +11,8 @@ package eu.wohlben.qits.cidaemon.protocol;
  *
  * <p>The contract is one run's worth of conversation, because that is a lease container's whole
  * life: {@link Hello}/{@link Ack}/{@link AckReceived}, then {@link Initialized} or {@link
- * InitFailed}, then any number of {@link RunStep}s, each answered by {@link StepChunk}* and a
+ * InitFailed} (preceded, since capability 4, by any number of {@link InitProgress}es), then any
+ * number of {@link RunStep}s, each answered by {@link StepChunk}* and a
  * terminal {@link StepFinished}, and finally {@link Close} — or, since capability 3, a {@link
  * Continue} answered by {@link Continued} or {@link ContinueFailed}, and the next run's {@link
  * RunStep}s in the same worktree. {@link Cancel} kills the step that is
@@ -45,13 +46,20 @@ public final class CiDaemonProtocol {
    * 0. Nothing else changed, so a daemon speaking 3 still accepts a host's {@link Ack} of 2: that
    * host simply never sends {@link Continue}.
    *
+   * <p>Version 4 (qits-2539): {@link InitProgress}, daemon → host, while the worktree is being
+   * made and while a {@link Continue} re-fetches — a phase and a snapshot of the pack bytes still
+   * being written, at most every ~10 s — so the host can wait out a slow mirror fetch for as long
+   * as it moves instead of ending the lease at a flat 120 s. The daemon sends it only to a host
+   * whose {@link Ack} said 4 or above and still accepts an {@link Ack} of 2 or 3: to such a host
+   * it simply stays silent during setup, as before, and the conversation is otherwise unchanged.
+   *
    * <p>There is no compat mode: a daemon that reads an {@link Ack} carrying a version it does not
    * know exits nonzero rather than guessing, because a half-understood protocol has nothing to
    * degrade to. The daemon binary is pinned per run by qits-ci (the protocol jar's version is the
    * binary's), so a version mismatch means a deploy landed between run creation and container
    * start — rare, loud, and cheap to retry.
    */
-  public static final int CAPABILITY_VERSION = 3;
+  public static final int CAPABILITY_VERSION = 4;
 
   private CiDaemonProtocol() {}
 
@@ -62,6 +70,7 @@ public final class CiDaemonProtocol {
     public static final String ACK_RECEIVED = "ackReceived";
     public static final String INITIALIZED = "initialized";
     public static final String INIT_FAILED = "initFailed";
+    public static final String INIT_PROGRESS = "initProgress";
     public static final String STEP_CHUNK = "stepChunk";
     public static final String STEP_FINISHED = "stepFinished";
     public static final String HEARTBEAT = "heartbeat";
@@ -98,6 +107,8 @@ public final class CiDaemonProtocol {
     public static final String BRANCH = "branch";
     public static final String SHA = "sha";
     public static final String TOKEN = "token";
+    public static final String PHASE = "phase";
+    public static final String BYTES = "bytes";
 
     private Field() {}
   }

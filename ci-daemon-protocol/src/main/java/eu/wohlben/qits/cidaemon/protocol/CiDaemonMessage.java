@@ -10,6 +10,7 @@ public sealed interface CiDaemonMessage
         AckReceived,
         Initialized,
         InitFailed,
+        InitProgress,
         StepChunk,
         StepFinished,
         Heartbeat,

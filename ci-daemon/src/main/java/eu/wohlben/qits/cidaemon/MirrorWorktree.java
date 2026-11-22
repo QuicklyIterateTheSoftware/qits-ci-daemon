@@ -2,6 +2,7 @@ package eu.wohlben.qits.cidaemon;
 
 import eu.wohlben.qits.cidaemon.protocol.ContinueFailed;
 import eu.wohlben.qits.cidaemon.protocol.InitFailed;
+import eu.wohlben.qits.cidaemon.protocol.InitProgress;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -21,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -30,22 +32,27 @@ import org.jboss.logging.Logger;
  * The run's checkout: a worktree of a warm bare mirror on the target, rather than a clone per step.
  *
  * <pre>
- *   under flock &lt;cache&gt;/&lt;projectId&gt;/&lt;repoName&gt;.lock:
- *     git clone --mirror (first use) | git fetch --prune origin (every later one)
- *     expire locked qits-ci entries older than the bound; git worktree prune --expire &lt;bound&gt;
+ *   every 10 s until it returns, an InitProgress{phase, bytes} snapshot (qits-2539):
+ *   [LOCK_WAIT] flock &lt;cache&gt;/&lt;projectId&gt;/&lt;repoName&gt;.lock, then under it:
+ *     [MIRROR_CLONE] git -c http.lowSpeed… clone --mirror (first use)
+ *     | [MIRROR_FETCH] git -c http.lowSpeed… fetch --prune origin (every later one)
+ *                    (both bounded by the mirror-sync timeout, 30 min; a stall is not retried)
+ *     [WORKTREE] expire locked qits-ci entries older than the bound;
+ *                git worktree prune --expire &lt;bound&gt;
  *     git worktree add --lock --reason "qits-ci run &lt;runId&gt; &lt;ISO instant&gt;" --detach
  *         &lt;work&gt;/&lt;runId&gt; &lt;sha&gt;
  *     git submodule init + sync, each url set to the sibling beside the run's origin
  *                                         (they write the mirror's shared config)
- *   then, for every submodule, at most 8 at once (qits-2310), all waited for:
- *     its own mirror, cloned under its own lock if missing
+ *   [SUBMODULES] then, for every submodule, at most 8 at once (qits-2310), all waited for:
+ *     its own mirror, cloned under its own lock if missing (the mirror-sync bound again)
  *     git -c submodule.&lt;name&gt;.url=&lt;sibling&gt; submodule update --init --depth 50
  *         [--reference &lt;its mirror&gt;] -- &lt;path&gt;    (transient failures retried)
  *     the first failure stops the ones not yet started; the running ones finish
- *   on Continue (qits-732), the lease's next run in the same worktree:
- *     under the lock: git fetch origin +refs/tags/&lt;branch&gt;:refs/tags/&lt;branch&gt;
+ *   on Continue (qits-732), the lease's next run in the same worktree, snapshots again:
+ *     [LOCK_WAIT] then under the lock, [MIRROR_FETCH]:
+ *                     git fetch origin +refs/tags/&lt;branch&gt;:refs/tags/&lt;branch&gt;
  *                     | git fetch origin &lt;sha&gt;          (skipped when the mirror has it)
- *     git checkout --force --detach &lt;sha&gt;              (no clean: target/ stays warm)
+ *     [WORKTREE] git checkout --force --detach &lt;sha&gt;   (no clean: target/ stays warm)
  *   on Close (under the lock again), this run's entry and nothing else:
  *     git worktree unlock; git worktree remove --force   | rm the dir and worktrees/&lt;id&gt;
  * </pre>
@@ -105,6 +112,21 @@ import org.jboss.logging.Logger;
  * 5xx. A failed submodule stops the ones not yet started and waits for the running ones, so the
  * run fails with the first broken submodule's path and no git child outlives the preparation.
  *
+ * <p><b>Why progress (qits-2539).</b> qits-ci gave a lease a flat 120 s from dial to {@code
+ * Initialized} and heard only a content-free heartbeat meanwhile. On a slow-link target a mirror
+ * 233 MiB behind needs about thirteen minutes of fetch — even a fast link took 111 s for it — so
+ * the host ended the lease, the container died, the fetch's half-written {@code tmp_pack} was
+ * discarded, and every retry started from zero: the run could never converge. So the setup now
+ * reports where it is ({@link InitProgress}): a phase set as this class moves, and the bytes of
+ * unfinished pack under the mirror being written, measured on disk by {@link SetupProgress} rather
+ * than parsed from git — which also sees another container's fetch of the same mirror while this
+ * one waits for its lock. The host keeps waiting while snapshots change, up to a total cap of half
+ * an hour, and so the mirror's network commands run under a bound of that length ({@link
+ * #mirrorSyncTimeoutSeconds}) instead of the 10 minutes every other git command keeps, with curl's
+ * low-speed abort ({@link #LOW_SPEED_LIMIT_BYTES}) so that a link that stops moving ends the run in
+ * five minutes, not thirty. The listener is handed in by {@link DaemonMain}, which alone decides
+ * whether a snapshot goes on the wire; this class only reports.
+ *
  * <p><b>Credentials</b> are the bootstrap's, exactly as for the old clone: the bootstrap writes a git
  * credential helper that answers with {@code $QITS_TOKEN}, and every git invocation here inherits
  * it. Nothing in this class reads the token: after a {@code Continue} the new run's {@code
@@ -154,6 +176,40 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
           // updates now run side by side with each other and with other runs' init and sync on
           // the mirror's shared config.
           Pattern.compile("could not lock config file", Pattern.CASE_INSENSITIVE));
+
+  /**
+   * How long the mirror's clone or fetch may run (qits-2539), against {@code
+   * qits.ci.git-timeout-seconds} for every other git command: half an hour, the host's total cap on
+   * a setup that keeps reporting progress, so it is the host that decides when a slow fetch has had
+   * enough rather than this bound cutting it off first. A stall does not wait this long — see
+   * {@link #LOW_SPEED_TIME_SECONDS}.
+   */
+  static final long DEFAULT_MIRROR_SYNC_TIMEOUT_SECONDS = Duration.ofMinutes(30).toSeconds();
+
+  /**
+   * Stall detection on every git command that talks to the git host for a mirror (qits-2539):
+   * {@code -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=300}, so curl gives up on a transfer
+   * that moved under 1000 B/s for five minutes. Five minutes and not less, because the git host
+   * (JGit) spends 50–60 s preparing a large pack before its first byte reaches a non-tty client —
+   * "nothing for a minute" is the normal start of a big fetch, and a bound near it would abort the
+   * very fetches the long timeout exists for.
+   */
+  static final int LOW_SPEED_LIMIT_BYTES = 1000;
+
+  /** See {@link #LOW_SPEED_LIMIT_BYTES}. */
+  static final int LOW_SPEED_TIME_SECONDS = 300;
+
+  /**
+   * What curl says when the low-speed bound fires — "Operation too slow. Less than 1000 bytes/sec
+   * transferred the last 300 seconds", as git reports it after {@code fatal: unable to access
+   * '<url>': } or {@code error: RPC failed; curl 28 }. Checked before {@link #TRANSIENT_FAILURES}
+   * (whose "RPC failed" and "early EOF" the same failure also prints) and never retried: a transfer
+   * that stalled for five minutes is a link or a git host in trouble, and two more attempts would
+   * triple the wait before the run hears about it.
+   */
+  private static final Pattern STALLED =
+      Pattern.compile(
+          "Operation too slow|Less than \\d+ bytes/sec transferred", Pattern.CASE_INSENSITIVE);
 
   /** The {@code detail} budget, matching a step chunk's; the tail is kept. */
   static final int DETAIL_MAX_CHARS = 8192;
@@ -206,6 +262,8 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
   private final CommandRunner runner;
   private final List<Duration> retryDelays;
   private final Duration staleAfter;
+  private final long mirrorSyncTimeoutSeconds;
+  private final Duration progressInterval;
 
   private volatile String shell = "sh";
   private volatile boolean processGroups;
@@ -238,6 +296,43 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
       CommandRunner runner,
       List<Duration> retryDelays,
       Duration staleAfter) {
+    this(
+        cacheRoot,
+        workRoot,
+        repositoryUrl,
+        projectId,
+        repoName,
+        repoId,
+        runId,
+        sha,
+        runner,
+        retryDelays,
+        staleAfter,
+        DEFAULT_MIRROR_SYNC_TIMEOUT_SECONDS,
+        SetupProgress.DEFAULT_INTERVAL);
+  }
+
+  /**
+   * @param mirrorSyncTimeoutSeconds the bound on the mirror's clone and fetch alone (qits-2539);
+   *     every other git command keeps {@code runner}'s own
+   * @param progressInterval how often {@link InitProgress} snapshots are taken while preparing
+   */
+  public MirrorWorktree(
+      Path cacheRoot,
+      Path workRoot,
+      String repositoryUrl,
+      String projectId,
+      String repoName,
+      String repoId,
+      String runId,
+      String sha,
+      CommandRunner runner,
+      List<Duration> retryDelays,
+      Duration staleAfter,
+      long mirrorSyncTimeoutSeconds,
+      Duration progressInterval) {
+    this.mirrorSyncTimeoutSeconds = mirrorSyncTimeoutSeconds;
+    this.progressInterval = progressInterval;
     this.cacheRoot = cacheRoot;
     this.workRoot = workRoot;
     this.repositoryUrl = repositoryUrl;
@@ -274,9 +369,18 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     }
   }
 
-  /** Make the worktree, or report why not. Never throws. */
-  @Override
+  /** {@link #prepare(Consumer)} with nobody listening for progress. */
   public Preparation prepare() {
+    return prepare(SetupProgress.NONE);
+  }
+
+  /**
+   * Make the worktree, or report why not, handing {@code progress} an {@link InitProgress}
+   * snapshot every {@link #progressInterval} while it works — and none after it returns. Never
+   * throws.
+   */
+  @Override
+  public Preparation prepare(Consumer<InitProgress> progress) {
     long started = System.nanoTime();
     Preparation tooling = probeTooling();
     if (tooling != null) {
@@ -303,13 +407,29 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     Path mirrorDir = projectDir.resolve(coordinates[1] + ".git");
     Path target = workRoot.resolve(runId);
     mirror = mirrorDir;
+    // LOCK_WAIT measures the mirror itself: whoever holds its lock is normally fetching it, and the
+    // pack they are writing is on this same volume — waiting behind a moving fetch is progress.
+    try (SetupProgress sampler =
+        SetupProgress.start(
+            progress, progressInterval, InitProgress.Phase.LOCK_WAIT, mirrorDir)) {
+      return prepare(sampler, projectDir, mirrorDir, coordinates[1], target, started);
+    }
+  }
 
+  private Preparation prepare(
+      SetupProgress progress,
+      Path projectDir,
+      Path mirrorDir,
+      String mirrorName,
+      Path target,
+      long started) {
     List<Submodule> submodules;
-    try (GitLock lock = GitLock.acquire(projectDir.resolve(coordinates[1] + ".lock"))) {
-      CommandRunner.Result synced = syncMirror(mirrorDir, repositoryUrl);
+    try (GitLock lock = GitLock.acquire(projectDir.resolve(mirrorName + ".lock"))) {
+      CommandRunner.Result synced = syncMirror(mirrorDir, repositoryUrl, progress);
       if (!synced.ok()) {
-        return new Preparation(InitFailed.Reason.CLONE_FAILED, tail(synced.output()));
+        return new Preparation(InitFailed.Reason.CLONE_FAILED, failureDetail(synced.output()));
       }
+      progress.enter(InitProgress.Phase.WORKTREE);
       Instant now = Instant.now();
       expireStaleEntries(mirrorDir, now);
       // Never a bare prune: see the class comment. Locked entries are skipped by prune whatever the
@@ -390,7 +510,13 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     }
 
     long submodulesStarted = System.nanoTime();
-    Preparation updated = updateSubmodules(projectDir, target, submodules);
+    progress.enter(InitProgress.Phase.SUBMODULES);
+    // Each `submodule update` clones its gitdir under this worktree's own admin modules/.
+    Path admin = adminDir;
+    if (admin != null) {
+      progress.watchModules(admin.resolve("modules"));
+    }
+    Preparation updated = updateSubmodules(projectDir, target, submodules, progress);
     if (updated != null) {
       return updated;
     }
@@ -409,19 +535,21 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
    * Every submodule's mirror and {@code submodule update}, {@link #SUBMODULE_PARALLELISM} at a
    * time; null when all of them succeeded, the failure to report otherwise.
    *
-   * <p><b>Nothing is interrupted.</b> {@link CommandRunner#forking} reads a child's output to the
-   * end before it waits, so an interrupt does not stop a running git — it only turns a finished
-   * one's result into "interrupted" — and a pool torn down with {@code shutdownNow} would return
-   * while its git children still write into this worktree. A failure instead stops further
-   * submodules from <em>starting</em> and waits for the ones already running, each bounded by the
-   * runner's own timeout, so no git child outlives {@link #prepare()}; an interrupt of the
-   * preparing thread does the same and is re-asserted on the way out.
+   * <p><b>Nothing is interrupted.</b> An interrupt makes {@link CommandRunner#forking} kill its
+   * git, but a pool torn down with {@code shutdownNow} returns without waiting for those kills to
+   * land, so its git children could still be writing into this worktree after {@link #prepare()}
+   * returned — and a submodule killed halfway leaves a gitdir the next attempt has to untangle. A
+   * failure instead stops further submodules from <em>starting</em> and waits for the ones already
+   * running, each bounded by the runner's own timeout, so no git child outlives {@link
+   * #prepare()}; an interrupt of the preparing thread does the same and is re-asserted on the way
+   * out.
    *
    * <p>The failure reported is the first in {@code .gitmodules} order among those that ran, not
    * whichever finished first, so the same broken submodule gives the same detail from one run to
    * the next.
    */
-  private Preparation updateSubmodules(Path projectDir, Path target, List<Submodule> submodules) {
+  private Preparation updateSubmodules(
+      Path projectDir, Path target, List<Submodule> submodules, SetupProgress progress) {
     if (submodules.isEmpty()) {
       return null;
     }
@@ -448,7 +576,7 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
                   }
                   CommandRunner.Result result;
                   try {
-                    result = updateSubmodule(projectDir, target, submodule);
+                    result = updateSubmodule(projectDir, target, submodule, progress);
                   } catch (RuntimeException e) {
                     result = new CommandRunner.Result(-1, String.valueOf(e));
                   }
@@ -511,8 +639,9 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
    * phase, and {@link #runner} is called from several threads at once — the production runner
    * keeps no state between calls, each fork being its own {@code ProcessBuilder}.
    */
-  private CommandRunner.Result updateSubmodule(Path projectDir, Path target, Submodule submodule) {
-    Path reference = referenceMirror(projectDir, submodule);
+  private CommandRunner.Result updateSubmodule(
+      Path projectDir, Path target, Submodule submodule, SetupProgress progress) {
+    Path reference = referenceMirror(projectDir, submodule, progress);
     List<String> argv = new ArrayList<>();
     if (submodule.url() != null && configKeyName(submodule.name())) {
       argv.add("-c");
@@ -553,9 +682,29 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
    * {@code <workRoot>/<first runId>}, locked under the first run's reason, and removed by the Close
    * as before. Submodules are not updated: the tag is the fold it was cut from plus a version
    * commit, which moves no gitlink.
+   *
+   * <p>{@code progress} hears {@link InitProgress} snapshots as {@link #prepare(Consumer)}'s does —
+   * {@link InitProgress.Phase#LOCK_WAIT}, {@link InitProgress.Phase#MIRROR_FETCH}, then {@link
+   * InitProgress.Phase#WORKTREE} for the checkout — because the re-fetch is the same kind of wait
+   * on the same mirror, and the host holds the Continue on the same evidence.
    */
   @Override
+  public Continuation continueAt(
+      String branch, String sha, Map<String, String> env, Consumer<InitProgress> progress) {
+    Path mirrorDir = mirror;
+    try (SetupProgress sampler =
+        SetupProgress.start(progress, progressInterval, InitProgress.Phase.LOCK_WAIT, mirrorDir)) {
+      return continueAt(branch, sha, env, sampler);
+    }
+  }
+
+  /** {@link #continueAt(String, String, Map, Consumer)} with nobody listening for progress. */
   public Continuation continueAt(String branch, String sha, Map<String, String> env) {
+    return continueAt(branch, sha, env, SetupProgress.NONE);
+  }
+
+  private Continuation continueAt(
+      String branch, String sha, Map<String, String> env, SetupProgress progress) {
     Path target = worktree;
     Path mirrorDir = mirror;
     if (target == null || mirrorDir == null) {
@@ -569,22 +718,25 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     }
     Map<String, String> gitEnv = env == null ? Map.of() : env;
     try (GitLock lock = GitLock.acquire(mirrorDir.resolveSibling(lockName(mirrorDir)))) {
+      progress.enter(InitProgress.Phase.MIRROR_FETCH);
       if (!hasCommit(mirrorDir, sha)) {
         StringBuilder said = new StringBuilder();
         if (branch != null && TAG_NAME.matcher(branch).matches() && !branch.contains("..")
             && !branch.endsWith("/") && !branch.endsWith(".lock")) {
           String ref = "refs/tags/" + branch;
           CommandRunner.Result byTag =
-              withRetry(() -> git(gitEnv, mirrorDir, "fetch", "origin", "+" + ref + ":" + ref), null);
+              withRetry(
+                  () -> networkGit(gitEnv, mirrorDir, "fetch", "origin", "+" + ref + ":" + ref),
+                  null);
           if (!byTag.ok()) {
-            said.append(byTag.output());
+            said.append(failureDetail(byTag.output()));
           }
         }
         if (!hasCommit(mirrorDir, sha)) {
           CommandRunner.Result bySha =
-              withRetry(() -> git(gitEnv, mirrorDir, "fetch", "origin", sha), null);
+              withRetry(() -> networkGit(gitEnv, mirrorDir, "fetch", "origin", sha), null);
           if (!bySha.ok()) {
-            said.append(bySha.output());
+            said.append(failureDetail(bySha.output()));
           }
         }
         if (!hasCommit(mirrorDir, sha)) {
@@ -598,6 +750,7 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
       return new Continuation(
           ContinueFailed.Reason.FETCH_FAILED, tail("the mirror could not be locked: " + e));
     }
+    progress.enter(InitProgress.Phase.WORKTREE);
     CommandRunner.Result checkout = git(gitEnv, target, "checkout", "--force", "--detach", sha);
     if (!checkout.ok()) {
       return new Continuation(ContinueFailed.Reason.CHECKOUT_FAILED, tail(checkout.output()));
@@ -785,19 +938,33 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     return null;
   }
 
-  /** Clone the mirror on first use, fetch it on every later one; transient failures retried. */
-  private CommandRunner.Result syncMirror(Path mirrorDir, String url) throws IOException {
+  /**
+   * Clone the mirror on first use, fetch it on every later one; transient failures retried, a
+   * stall not (see {@link #STALLED}). Both run under the mirror-sync bound with stall detection
+   * ({@link #networkGit}). {@code progress}, when given, is moved to {@link
+   * InitProgress.Phase#MIRROR_CLONE} or {@link InitProgress.Phase#MIRROR_FETCH} — given for the
+   * run's own mirror only, since a submodule's is made while the phase already says SUBMODULES.
+   */
+  private CommandRunner.Result syncMirror(Path mirrorDir, String url, SetupProgress progress)
+      throws IOException {
     boolean exists = Files.isRegularFile(mirrorDir.resolve("HEAD"));
     if (exists) {
       // The url is set every time: it is the run's, and the same repository may be addressed
       // differently from one plane to the next. The mirror's identity is its path, not its url.
       git(mirrorDir, "remote", "set-url", "origin", url);
-      return withRetry(() -> git(mirrorDir, "fetch", "--prune", "origin"), null);
+      if (progress != null) {
+        progress.enter(InitProgress.Phase.MIRROR_FETCH);
+      }
+      return withRetry(
+          () -> networkGit(Map.of(), mirrorDir, "fetch", "--prune", "origin"), null);
     }
     Files.createDirectories(mirrorDir.getParent());
+    if (progress != null) {
+      progress.enter(InitProgress.Phase.MIRROR_CLONE);
+    }
     // `--` so a url beginning with a dash is a positional, never an option.
     return withRetry(
-        () -> runner.run(null, "git", "clone", "--mirror", "--", url, mirrorDir.toString()),
+        () -> networkGit(Map.of(), null, "clone", "--mirror", "--", url, mirrorDir.toString()),
         mirrorDir);
   }
 
@@ -806,7 +973,7 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
    * when not. Null — no reference, a full fetch from the remote — when its name cannot be a path
    * segment or its clone failed; a missing reference makes the update slower, never wrong.
    */
-  private Path referenceMirror(Path projectDir, Submodule submodule) {
+  private Path referenceMirror(Path projectDir, Submodule submodule, SetupProgress progress) {
     String name = repositoryName(submodule.url());
     if (name == null) {
       return null;
@@ -815,19 +982,23 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     if (Files.isRegularFile(subMirror.resolve("HEAD"))) {
       return subMirror;
     }
+    // Watched from before the lock, as the parent's is: another run cloning it is progress too.
+    progress.watch(subMirror);
     try (GitLock lock = GitLock.acquire(projectDir.resolve(name + ".lock"))) {
       if (Files.isRegularFile(subMirror.resolve("HEAD"))) {
         return subMirror; // another run made it while this one waited
       }
-      CommandRunner.Result cloned = syncMirror(subMirror, submodule.url());
+      CommandRunner.Result cloned = syncMirror(subMirror, submodule.url(), null);
       if (cloned.ok()) {
         return subMirror;
       }
       LOG.warnf(
           "ci-daemon could not create the mirror for submodule %s (%s); updating it without one",
-          submodule.path(), tail(cloned.output()));
+          submodule.path(), failureDetail(cloned.output()));
     } catch (IOException e) {
       LOG.warnf("ci-daemon could not lock the mirror for submodule %s: %s", submodule.path(), e);
+    } finally {
+      progress.unwatch(subMirror);
     }
     return null;
   }
@@ -921,8 +1092,55 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     return env.isEmpty() ? runner.run(null, argv) : runner.run(null, env, argv);
   }
 
+  /**
+   * A git command that moves a mirror's pack over the network (qits-2539): bounded by {@link
+   * #mirrorSyncTimeoutSeconds} rather than the runner's own, and with curl's low-speed abort set
+   * ({@link #LOW_SPEED_LIMIT_BYTES}) so a stall ends in minutes rather than at that bound. The
+   * {@code -c} options go before the subcommand, where git reads them as configuration; after it
+   * they would be the subcommand's own arguments. {@code dir} null runs without {@code -C} — the
+   * clone, which names its target itself.
+   */
+  private CommandRunner.Result networkGit(Map<String, String> env, Path dir, String... args) {
+    List<String> argv = new ArrayList<>();
+    argv.add("git");
+    if (dir != null) {
+      argv.add("-C");
+      argv.add(dir.toString());
+    }
+    argv.add("-c");
+    argv.add("http.lowSpeedLimit=" + LOW_SPEED_LIMIT_BYTES);
+    argv.add("-c");
+    argv.add("http.lowSpeedTime=" + LOW_SPEED_TIME_SECONDS);
+    argv.addAll(List.of(args));
+    return runner.run(mirrorSyncTimeoutSeconds, null, env, argv.toArray(String[]::new));
+  }
+
+  /** Whether git's output says the low-speed bound ended the transfer. */
+  static boolean stalled(String output) {
+    return output != null && STALLED.matcher(output).find();
+  }
+
+  /**
+   * The bounded detail for a failed network command, with a closing line saying so when it was a
+   * stall — at the end, so {@link #tail} never cuts it away, and so the run's reader learns that
+   * it was the link that stopped moving, not the repository that was refused.
+   */
+  private static String failureDetail(String output) {
+    if (!stalled(output)) {
+      return tail(output);
+    }
+    return tail(
+        (output == null ? "" : output)
+            + "\nThe transfer stalled: under "
+            + LOW_SPEED_LIMIT_BYTES
+            + " bytes/s for "
+            + LOW_SPEED_TIME_SECONDS
+            + " s (http.lowSpeedLimit/http.lowSpeedTime), so git gave up; not retried.");
+  }
+
   private static String transientReason(String output) {
-    if (output == null) {
+    if (output == null || stalled(output)) {
+      // A stall also prints "RPC failed" and "early EOF"; it is still not worth a retry.
       return null;
     }
     for (Pattern pattern : TRANSIENT_FAILURES) {

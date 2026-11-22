@@ -11,6 +11,7 @@ import eu.wohlben.qits.cidaemon.protocol.ContinueFailed;
 import eu.wohlben.qits.cidaemon.protocol.Continued;
 import eu.wohlben.qits.cidaemon.protocol.Hello;
 import eu.wohlben.qits.cidaemon.protocol.InitFailed;
+import eu.wohlben.qits.cidaemon.protocol.InitProgress;
 import eu.wohlben.qits.cidaemon.protocol.Initialized;
 import eu.wohlben.qits.cidaemon.protocol.RunStep;
 import eu.wohlben.qits.cidaemon.protocol.StepFinished;
@@ -31,9 +32,9 @@ import org.jboss.logging.Logger;
  * The whole life of a CI lease's container, in one flow:
  *
  * <pre>
- *   dial → Hello → Ack → AckReceived → mirror + worktree → Initialized →
+ *   dial → Hello → Ack → AckReceived → mirror + worktree (InitProgress*) → Initialized →
  *     (RunStep → StepChunk* → StepFinished)*
- *     [ Continue → fetch + checkout in the same worktree → Continued
+ *     [ Continue → fetch + checkout in the same worktree (InitProgress*) → Continued
  *         (RunStep{stepIndex from 0} → StepChunk* → StepFinished)* ]
  *     → Close → worktree remove → flush telemetry → exit 0
  * </pre>
@@ -57,6 +58,12 @@ import org.jboss.logging.Logger;
  * step index so {@code RunStep{0}} runs again — the lease-wide output {@code seq} goes on counting —
  * and answers {@code Continued}, or {@code ContinueFailed} and stays up for the host's {@code
  * Close}.
+ *
+ * <p><b>Progress while the worktree is made (capability 4, qits-2539).</b> The worktree hands this
+ * class an {@link InitProgress} snapshot every ~10 s while it prepares or continues; whether it
+ * goes on the wire is decided here, where the socket and the host's {@code Ack} are: only to a
+ * host whose Ack said 4 or above ({@link #hostCapability}), only while the socket is live, and
+ * never held through an outage. A host at 2 or 3 hears exactly the conversation it always did.
  *
  * <p><b>Every ending is an exit</b>, and every ending after initialization removes the worktree
  * first: the mirror lives on the target's cache volume and outlives this container, so a worktree
@@ -98,18 +105,23 @@ public final class DaemonMain implements ControlSocket.Listener {
 
   /** The run's checkout. {@link MirrorWorktree} in production. */
   public interface Worktree {
-    /** Make the worktree, or say why not. */
-    MirrorWorktree.Preparation prepare();
+    /**
+     * Make the worktree, or say why not, handing {@code progress} a snapshot of where it is every
+     * ~10 s meanwhile (qits-2539) — never after returning. {@code progress} only reports; whether
+     * a snapshot reaches the host is the caller's decision, so an implementation never asks.
+     */
+    MirrorWorktree.Preparation prepare(Consumer<InitProgress> progress);
 
     /** Remove it again; idempotent, never throws, a no-op when nothing was made. */
     void remove();
 
     /**
      * Move the prepared worktree to {@code sha} for the lease's next run (qits-732), in place and
-     * without cleaning it, with {@code env} — the new run's identity — over every git child.
-     * Never throws.
+     * without cleaning it, with {@code env} — the new run's identity — over every git child, and
+     * {@code progress} hearing about the re-fetch as {@link #prepare} does. Never throws.
      */
-    MirrorWorktree.Continuation continueAt(String branch, String sha, Map<String, String> env);
+    MirrorWorktree.Continuation continueAt(
+        String branch, String sha, Map<String, String> env, Consumer<InitProgress> progress);
   }
 
   /** Builds one step's execution. {@link StepProcess}'s constructor in production. */
@@ -162,6 +174,16 @@ public final class DaemonMain implements ControlSocket.Listener {
 
   private final CompletableFuture<Integer> exit = new CompletableFuture<>();
   private final AtomicBoolean acked = new AtomicBoolean();
+
+  /**
+   * The capability version of the latest {@code Ack}, 0 before the first. What decides whether an
+   * {@link InitProgress} goes on the wire: a host that Acked 2 or 3 predates the frame, and its
+   * codec would fail to decode it — an undecodable frame logged once every ten seconds of setup,
+   * for a conversation that otherwise works. The latest rather than the first, because a re-dial
+   * during a deploy may land on a host of the other version.
+   */
+  private volatile int hostCapability;
+
   private final AtomicBoolean ending = new AtomicBoolean();
 
   /** A RunStep has been accepted at all; the Initialized resend and exit 7 both ask. */
@@ -428,13 +450,17 @@ public final class DaemonMain implements ControlSocket.Listener {
   }
 
   /**
-   * The host versions this daemon can talk to: its own, and 2 — capability 3 only added {@code
-   * Continue}, which a host speaking 2 never sends, so nothing in that conversation is
-   * half-understood. Anything else is still an exit, not a guess.
+   * The host versions this daemon can talk to: its own, 3 and 2. Capability 3 only added {@code
+   * Continue}, which a host speaking 2 never sends; capability 4 only added {@link InitProgress},
+   * which this daemon never sends to a host below 4 ({@link #hostCapability}). So nothing in either
+   * older conversation is half-understood. Anything else is still an exit, not a guess.
    */
   static boolean understands(int hostVersion) {
-    return hostVersion == 2 || hostVersion == CiDaemonProtocol.CAPABILITY_VERSION;
+    return hostVersion >= 2 && hostVersion <= CiDaemonProtocol.CAPABILITY_VERSION;
   }
+
+  /** The first capability whose host decodes {@link InitProgress}. */
+  static final int INIT_PROGRESS_CAPABILITY = 4;
 
   private void onAck(Ack ack) {
     if (!understands(ack.capabilityVersion())) {
@@ -451,6 +477,7 @@ public final class DaemonMain implements ControlSocket.Listener {
       closeAndFinish(ExitCode.CAPABILITY_MISMATCH, why);
       return;
     }
+    hostCapability = ack.capabilityVersion();
     java.util.List<RunStep> parked = null;
     synchronized (this) {
       if (acked.compareAndSet(false, true)) {
@@ -488,7 +515,7 @@ public final class DaemonMain implements ControlSocket.Listener {
     Spans.Span checkout = telemetry.span("checkout");
     MirrorWorktree.Preparation preparation;
     try {
-      preparation = worktree.prepare();
+      preparation = worktree.prepare(this::progress);
     } catch (RuntimeException e) {
       LOG.error("ci-daemon initialization threw", e);
       preparation =
@@ -653,7 +680,7 @@ public final class DaemonMain implements ControlSocket.Listener {
               : identity.tokenSubject());
       MirrorWorktree.Continuation moved;
       try {
-        moved = worktree.continueAt(next.branch(), next.sha(), identity.env());
+        moved = worktree.continueAt(next.branch(), next.sha(), identity.env(), this::progress);
       } catch (RuntimeException e) {
         LOG.error("ci-daemon Continue threw", e);
         moved =
@@ -675,6 +702,24 @@ public final class DaemonMain implements ControlSocket.Listener {
     } finally {
       synchronized (this) {
         continuing = false;
+      }
+    }
+  }
+
+  /**
+   * A worktree's progress snapshot, from its sampler thread: on the wire to a host at capability 4
+   * or above while the socket is live, and otherwise dropped. Never held for a re-Ack like the
+   * frames {@link #deliver} keeps — by the time the socket is back a snapshot describes the past,
+   * and the next one is at most ten seconds away. It still takes its place in the outbox's order,
+   * so it cannot overtake an {@code Initialized} or a replay.
+   */
+  private void progress(InitProgress snapshot) {
+    if (hostCapability < INIT_PROGRESS_CAPABILITY || ending.get()) {
+      return;
+    }
+    synchronized (outbox) {
+      if (live) {
+        transmit(nextOrdinal++, snapshot); // a failed write is dropped by hold(): see its default
       }
     }
   }

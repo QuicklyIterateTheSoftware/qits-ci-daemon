@@ -19,6 +19,7 @@ import eu.wohlben.qits.cidaemon.protocol.Continued;
 import eu.wohlben.qits.cidaemon.protocol.Heartbeat;
 import eu.wohlben.qits.cidaemon.protocol.Hello;
 import eu.wohlben.qits.cidaemon.protocol.InitFailed;
+import eu.wohlben.qits.cidaemon.protocol.InitProgress;
 import eu.wohlben.qits.cidaemon.protocol.Initialized;
 import eu.wohlben.qits.cidaemon.protocol.RunStep;
 import eu.wohlben.qits.cidaemon.protocol.StepChunk;
@@ -230,12 +231,120 @@ class DaemonMainTest {
     host.awaitDrained();
 
     assertEquals(ExitCode.OK, code);
-    assertEquals(3, host.first(Hello.class).capabilityVersion(), "the daemon announces 3");
+    assertEquals(4, host.first(Hello.class).capabilityVersion(), "the daemon announces 4");
     assertNotNull(host.first(StepFinished.class));
     assertTrue(DaemonMain.understands(2));
     assertTrue(DaemonMain.understands(3));
+    assertTrue(DaemonMain.understands(4));
     assertFalse(DaemonMain.understands(1));
-    assertFalse(DaemonMain.understands(4));
+    assertFalse(DaemonMain.understands(5));
+  }
+
+  /** A host acking {@code capability}, answering Initialized with a step, the step with Close. */
+  private Host hostAcking(int capability) throws Exception {
+    return host(
+        (h, message) -> {
+          if (message instanceof Hello) {
+            h.send(new Ack(capability));
+          } else if (message instanceof Initialized) {
+            h.send(new RunStep("c1", 0, "true", 30, Map.of()));
+          }
+        });
+  }
+
+  /**
+   * A worktree whose preparation reports progress the way the sampler does, a few times over a
+   * stretch long enough for the Ack's release to have opened the socket's gate.
+   */
+  private ScriptedWorktree reportingWorktree() {
+    ScriptedWorktree worktree = worktree(() -> MirrorWorktree.Preparation.READY);
+    worktree.reports =
+        List.of(
+            new InitProgress(InitProgress.Phase.LOCK_WAIT, 0),
+            new InitProgress(InitProgress.Phase.MIRROR_FETCH, 4096),
+            new InitProgress(InitProgress.Phase.MIRROR_FETCH, 65536));
+    return worktree;
+  }
+
+  @Test
+  void aHostThatAckedCapabilityFourHearsTheSetupProgressBeforeInitialized() throws Exception {
+    Host host = hostAcking(4);
+
+    int code =
+        runDaemon(host.url("/ci/daemon"), reportingWorktree(), 30).get(30, TimeUnit.SECONDS);
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    List<InitProgress> progress = host.all(InitProgress.class);
+    assertEquals(
+        List.of(
+            new InitProgress(InitProgress.Phase.LOCK_WAIT, 0),
+            new InitProgress(InitProgress.Phase.MIRROR_FETCH, 4096),
+            new InitProgress(InitProgress.Phase.MIRROR_FETCH, 65536)),
+        progress);
+    synchronized (host.received) {
+      // Every snapshot precedes the Initialized it led up to: none may arrive after it.
+      int initialized = indexOfFirst(host.received, Initialized.class);
+      int lastProgress = -1;
+      for (int i = 0; i < host.received.size(); i++) {
+        if (host.received.get(i) instanceof InitProgress) {
+          lastProgress = i;
+        }
+      }
+      assertTrue(initialized > lastProgress, () -> "out of order: " + host.received);
+    }
+  }
+
+  @Test
+  void aHostThatAckedCapabilityThreeIsNeverSentSetupProgressAndTheRunStillCompletes()
+      throws Exception {
+    // A capability-3 host's codec does not know the frame: sending it would be an undecodable frame
+    // logged every ten seconds of setup. The daemon speaking 4 stays silent instead, as before.
+    Host host = hostAcking(3);
+    ScriptedWorktree worktree = reportingWorktree();
+
+    int code = runDaemon(host.url("/ci/daemon"), worktree, 30).get(30, TimeUnit.SECONDS);
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    assertEquals(3, worktree.reported.get(), "the worktree reported; the daemon kept it back");
+    assertEquals(List.of(), host.all(InitProgress.class));
+    assertNotNull(host.first(Initialized.class));
+    assertNotNull(host.first(StepFinished.class));
+  }
+
+  @Test
+  void aContinuesRefetchReportsProgressToAHostAtCapabilityFour() throws Exception {
+    Host host =
+        host(
+            (h, message) -> {
+              switch (message) {
+                case Hello hello -> h.send(new Ack(4));
+                case Initialized i -> h.send(new RunStep("p1", 0, "true", 30, Map.of()));
+                case StepFinished f when f.correlationId().equals("p1") -> h.send(phaseTwo());
+                case Continued c -> h.send(new RunStep("p2", 0, "true", 30, Map.of()));
+                case StepFinished f -> h.send(new Close());
+                default -> {}
+              }
+            });
+    host.closeAfterStep = false;
+    ScriptedWorktree worktree = worktree(() -> MirrorWorktree.Preparation.READY);
+    worktree.continueReports = List.of(new InitProgress(InitProgress.Phase.MIRROR_FETCH, 777));
+
+    int code =
+        runDaemon(tokenEnv(host.url("/ci/daemon")), worktree, 30, 10_000).get(30, TimeUnit.SECONDS);
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    assertEquals(
+        List.of(new InitProgress(InitProgress.Phase.MIRROR_FETCH, 777)),
+        host.all(InitProgress.class));
+    synchronized (host.received) {
+      assertTrue(
+          indexOfFirst(host.received, InitProgress.class)
+              < indexOfFirst(host.received, Continued.class),
+          () -> "out of order: " + host.received);
+    }
   }
 
   /** The second run of a release request, as qits-ci sends it after the first run's last step. */
@@ -1612,9 +1721,36 @@ class DaemonMainTest {
       this.prepare = prepare;
     }
 
+    /** What the preparation hands its progress listener, 50 ms apart, before its outcome. */
+    volatile List<InitProgress> reports = List.of();
+
+    /** What a Continue hands its progress listener before its outcome. */
+    volatile List<InitProgress> continueReports = List.of();
+
+    /** How many snapshots the worktree handed over, whatever the daemon did with them. */
+    final AtomicInteger reported = new AtomicInteger();
+
     @Override
-    public MirrorWorktree.Preparation prepare() {
+    public MirrorWorktree.Preparation prepare(
+        java.util.function.Consumer<InitProgress> progress) {
+      report(reports, progress);
       return prepare.get();
+    }
+
+    private void report(
+        List<InitProgress> snapshots, java.util.function.Consumer<InitProgress> to) {
+      for (InitProgress snapshot : snapshots) {
+        try {
+          // Spaced out like the sampler's ticks, and late enough that the Ack has opened the gate
+          // the way ten seconds always does in a lease.
+          Thread.sleep(50);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+        reported.incrementAndGet();
+        to.accept(snapshot);
+      }
     }
 
     @Override
@@ -1630,8 +1766,12 @@ class DaemonMainTest {
 
     @Override
     public MirrorWorktree.Continuation continueAt(
-        String branch, String sha, Map<String, String> env) {
+        String branch,
+        String sha,
+        Map<String, String> env,
+        java.util.function.Consumer<InitProgress> progress) {
       continuations.add(List.of(branch, sha, env));
+      report(continueReports, progress);
       return continuation;
     }
   }

@@ -230,19 +230,74 @@ class CiDaemonCodecTest {
   }
 
   @Test
-  void theCapabilityVersionIsThree() {
+  void theCapabilityVersionIsFour() {
     // Pinned so a bump is a deliberate edit rather than a side effect. It reaches qits-ci as a
     // version bump of this jar, and the host's side of the skew is decided there. 3 is qits-732's
-    // Continue.
-    assertEquals(3, CiDaemonProtocol.CAPABILITY_VERSION);
+    // Continue, 4 is qits-2539's InitProgress.
+    assertEquals(4, CiDaemonProtocol.CAPABILITY_VERSION);
   }
 
   @Test
-  void anAckOfEitherCapabilityTwoOrThreeRoundTripsUnchanged() {
-    // The daemon accepts both — a capability-2 host simply never sends Continue — and it can only
-    // tell them apart if the codec hands it the number it received.
+  void anAckOfCapabilityTwoThreeOrFourRoundTripsUnchanged() {
+    // The daemon accepts all three — a capability-2 host never sends Continue, and only a host at 4
+    // is sent InitProgress — and it can only tell them apart if the codec hands it the number.
     assertEquals(new Ack(2), roundTrip(new Ack(2)));
     assertEquals(new Ack(3), roundTrip(new Ack(3)));
+    assertEquals(new Ack(4), roundTrip(new Ack(4)));
+  }
+
+  @Test
+  void initProgressRoundTripsEveryPhaseWithItsBytes() {
+    for (InitProgress.Phase phase : InitProgress.Phase.values()) {
+      InitProgress progress = new InitProgress(phase, 1234L);
+      assertEquals(progress, roundTrip(progress));
+    }
+    Map<String, Object> map =
+        CiDaemonCodec.encode(new InitProgress(InitProgress.Phase.MIRROR_FETCH, 42L));
+    assertEquals(CiDaemonProtocol.Type.INIT_PROGRESS, map.get(CiDaemonProtocol.Field.TYPE));
+    assertEquals("MIRROR_FETCH", map.get(CiDaemonProtocol.Field.PHASE));
+    assertEquals(42L, map.get(CiDaemonProtocol.Field.BYTES));
+  }
+
+  @Test
+  void initProgressKeepsAPackSizeBeyondIntRange() {
+    // A cold mirror of a large repository is gigabytes of pack: an int would wrap, and a host
+    // comparing snapshots would read the wrap as a change in the wrong direction.
+    InitProgress progress = new InitProgress(InitProgress.Phase.MIRROR_CLONE, 5_000_000_000L);
+    assertEquals(progress, roundTrip(progress));
+  }
+
+  @Test
+  void initProgressBytesDecodeFromWhicheverNumberTheJsonLayerChose() {
+    // Jackson hands a small number over as an Integer, Vert.x as a Long.
+    Map<String, Object> map =
+        Map.of(
+            CiDaemonProtocol.Field.TYPE, CiDaemonProtocol.Type.INIT_PROGRESS,
+            CiDaemonProtocol.Field.PHASE, "LOCK_WAIT",
+            CiDaemonProtocol.Field.BYTES, 7);
+    assertEquals(new InitProgress(InitProgress.Phase.LOCK_WAIT, 7L), CiDaemonCodec.decode(map));
+  }
+
+  @Test
+  void initProgressWithoutAPhaseOrBytesDecodesToTheirEmptyValues() {
+    Map<String, Object> map =
+        Map.of(CiDaemonProtocol.Field.TYPE, CiDaemonProtocol.Type.INIT_PROGRESS);
+    assertEquals(new InitProgress(null, 0L), CiDaemonCodec.decode(map));
+  }
+
+  @Test
+  void decodeRejectsAnUnknownInitProgressPhase() {
+    // As with InitFailed's reason: a phase this version does not know is a capability mismatch, and
+    // decoding it as null would hand the host a run of identical snapshots that read as a stall.
+    Map<String, Object> map =
+        Map.of(
+            CiDaemonProtocol.Field.TYPE,
+            CiDaemonProtocol.Type.INIT_PROGRESS,
+            CiDaemonProtocol.Field.PHASE,
+            "GARBAGE_COLLECT",
+            CiDaemonProtocol.Field.BYTES,
+            1L);
+    assertThrows(IllegalArgumentException.class, () -> CiDaemonCodec.decode(map));
   }
 
   @Test

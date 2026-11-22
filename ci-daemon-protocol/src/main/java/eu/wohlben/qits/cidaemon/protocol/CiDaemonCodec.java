@@ -36,6 +36,11 @@ public final class CiDaemonCodec {
         map.put(Field.REASON, m.reason() == null ? null : m.reason().name());
         map.put(Field.DETAIL, m.detail());
       }
+      case InitProgress m -> {
+        map.put(Field.TYPE, Type.INIT_PROGRESS);
+        map.put(Field.PHASE, m.phase() == null ? null : m.phase().name());
+        map.put(Field.BYTES, m.bytes());
+      }
       case StepChunk m -> {
         map.put(Field.TYPE, Type.STEP_CHUNK);
         map.put(Field.CORRELATION_ID, m.correlationId());
@@ -105,6 +110,8 @@ public final class CiDaemonCodec {
       case Type.ACK_RECEIVED -> new AckReceived();
       case Type.INITIALIZED -> new Initialized();
       case Type.INIT_FAILED -> new InitFailed(reason(map, Field.REASON), str(map, Field.DETAIL));
+      case Type.INIT_PROGRESS ->
+          new InitProgress(phase(map, Field.PHASE), longVal(map, Field.BYTES));
       case Type.STEP_CHUNK ->
           new StepChunk(
               str(map, Field.CORRELATION_ID),
@@ -200,6 +207,20 @@ public final class CiDaemonCodec {
   private static InitFailed.Reason reason(Map<String, Object> map, String key) {
     String value = str(map, key);
     return value == null ? null : InitFailed.Reason.valueOf(value);
+  }
+
+  /**
+   * As {@link #reason}: absent decodes to {@code null}, and an <em>unknown</em> phase throws, so
+   * the frame fails to decode like any other malformed one. Not mapped to {@code null} or to a
+   * nearby constant even though the frame is only advisory: a phase this version does not know
+   * means the daemon speaks a capability the host's jar does not, and the host — which compares
+   * snapshots to decide whether a setup is moving — would otherwise see a run of identical {@code
+   * (null, bytes)} snapshots and misread a working setup as a stalled one. The undecodable-frame
+   * log line names the mismatch instead.
+   */
+  private static InitProgress.Phase phase(Map<String, Object> map, String key) {
+    String value = str(map, key);
+    return value == null ? null : InitProgress.Phase.valueOf(value);
   }
 
   /** As {@link #reason}: absent decodes to {@code null}, unknown throws. */

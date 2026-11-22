@@ -119,6 +119,11 @@ public class Main {
     @ConfigProperty(name = "qits.ci.git-timeout-seconds", defaultValue = "600")
     long gitTimeoutSeconds;
 
+    // qits-2539: the mirror's clone and fetch alone run under this bound instead, long enough to
+    // outlive qits-ci's total setup cap on a slow target; see MirrorWorktree.networkGit.
+    @ConfigProperty(name = "qits.ci.mirror-sync-timeout-seconds", defaultValue = "1800")
+    long mirrorSyncTimeoutSeconds;
+
     // qits-1253: how long to wait before each retry after the git host answers a mirror clone or
     // fetch with a transient failure (a 503, a dropped connection). Comma-separated,
     // ISO-8601-ish with the `PT` prefix implied: "2S,5S" means two attempts after the first, after
@@ -210,7 +215,9 @@ public class Main {
               env.sha(),
               CommandRunner.forking(gitTimeoutSeconds),
               parseCloneRetryDelays(cloneRetryDelays),
-              Duration.ofSeconds(worktreeStaleAfterSeconds));
+              Duration.ofSeconds(worktreeStaleAfterSeconds),
+              mirrorSyncTimeoutSeconds,
+              SetupProgress.DEFAULT_INTERVAL);
       // One counter for every step of the lease; see StepProcess on seq.
       AtomicLong seq = new AtomicLong();
       // qits-1807: the buildctl shim, resolved and written once per lease — the image does not

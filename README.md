@@ -130,13 +130,14 @@ build JDK's `cacerts`, which GraalVM embeds at build time, and `quarkus.ssl.nati
 carries the reasoning. The edge's certificate therefore has to chain to a public root.
 
 
-Capability version 3 (qits-732; capability 2 was qits-1541). One lease, one daemon, every step —
-and, for a release request, both of its runs:
+Capability version 4 (qits-2539; 3 was qits-732, 2 was qits-1541). One lease, one daemon, every
+step — and, for a release request, both of its runs:
 
-    dial → Hello{capabilityVersion: 3} → Ack{2|3} → AckReceived
-         → mirror + worktree → Initialized
+    dial → Hello{capabilityVersion: 4} → Ack{2|3|4} → AckReceived
+         → mirror + worktree, InitProgress{phase, bytes}* every 10 s (to an Ack of 4 only) → Initialized
          → ( RunStep{stepIndex, script, timeoutSeconds, env} → StepChunk* → StepFinished{stepIndex, exitCode, timedOut} )*
-         [ → Continue{runId, branch, sha, token, env} → fetch tag + checkout in the same worktree → Continued{runId}
+         [ → Continue{runId, branch, sha, token, env} → fetch tag + checkout in the same worktree
+             (InitProgress* again) → Continued{runId}
            → ( RunStep{stepIndex from 0, ...} → StepChunk* → StepFinished )* ]
          → Close → git worktree unlock + remove --force → flush telemetry → socket closed → exit 0
 
@@ -144,8 +145,46 @@ and, for a release request, both of its runs:
 with `InitFailed`, whose `reason` is the structured signal that retired qits-ci's old
 prelude-sentinel inference. Capability 1 — one container, one step, one shallow clone — is gone, not
 kept beside it: qits-ci pins this daemon by the protocol jar's version, so an old service keeps
-fetching an old binary and there is no dual mode. Capability 3 only added `Continue`, so the daemon
-accepts an `Ack` of 2 as well (that host never sends one); any other version is still exit 4.
+fetching an old binary and there is no dual mode. Capability 3 only added `Continue` and 4 only
+added `InitProgress`, so the daemon accepts an `Ack` of 2 or 3 as well: a host at 2 never sends
+`Continue`, and a host below 4 is never sent `InitProgress` — the daemon records the `Ack`'s version
+and stays silent during setup, as before. Any other version is still exit 4.
+
+**Setup progress (capability 4, qits-2539).** qits-ci used to give a lease a flat 120 s from dial to
+`Initialized`, hearing nothing meanwhile but a `Heartbeat` that says the process is alive and not
+whether the setup is getting anywhere. On a slow-link target (ws-proof, ~300 KB/s) a mirror 233 MiB
+behind needs about thirteen minutes of `git fetch` — even a fast link took 111 s — so the host ended
+the lease, the container died with the fetch's half-written `tmp_pack`, and every retry started
+from zero: a run that could never converge. So while the worktree is made, and while a `Continue`
+re-fetches, a sampler sends `InitProgress{phase, bytes}` every 10 s (the first after 10 s, none after
+`Initialized`):
+
+| `phase` | While |
+|---|---|
+| `LOCK_WAIT` | waiting for the mirror's lock |
+| `MIRROR_CLONE` / `MIRROR_FETCH` | `git clone --mirror` / `git fetch` into the mirror |
+| `WORKTREE` | stale-entry expiry, `worktree add`, submodule init + sync, a Continue's checkout |
+| `SUBMODULES` | the submodules' mirrors and `submodule update`s |
+
+`bytes` is a snapshot, measured on disk and never parsed out of git: the sizes of `tmp_pack_*` in
+`<mirror>/objects/pack/` and of everything under `<mirror>/objects/incoming-*` — during
+`SUBMODULES` also under each submodule mirror being cloned and the worktree's admin `modules/`. It
+falls when a pack completes and is renamed into place, and it may sit at 0 for the minute the git
+host (JGit) spends preparing a large pack before its first byte. `LOCK_WAIT` measures the same
+mirror on purpose: whoever holds the lock is normally another lease fetching it, and that growth is
+progress too. The host treats any change of `(phase, bytes)` as progress and waits, up to a total
+cap of 30 minutes. A snapshot is never held through an outage.
+
+That cap is why the mirror's network commands — the clone or fetch of the run's mirror, a
+submodule mirror's clone, a `Continue`'s fetches — run under `qits.ci.mirror-sync-timeout-seconds`
+(1800) rather than `qits.ci.git-timeout-seconds` (600, every other git command), and carry `-c
+http.lowSpeedLimit=1000 -c http.lowSpeedTime=300` before the subcommand: a transfer under 1000 B/s
+for five minutes is abandoned with curl's `Operation too slow. Less than 1000 bytes/sec transferred
+the last 300 seconds`, which reaches `InitFailed.detail` (or `ContinueFailed.detail`) with a closing
+line saying it stalled, and is **not** retried — two more attempts would triple the wait. Five
+minutes and not less, because of that first silent minute. Both bounds are now real: the runner
+drains a child's output on a thread of its own and kills it (and its `git-remote-https`) at the
+bound, where it used to read to EOF first and start the clock only then.
 
 **One lease, two runs (qits-732).** A release request's phase-1 run (QA on the fold) and phase-2
 run (the build of the cut tag) share one lease. After phase 1's last `StepFinished` the host sends
@@ -179,7 +218,8 @@ never from the GitHub url the estate's `.gitmodules` commit. Credentials
 are the bootstrap's: it writes a git credential helper answering with `$QITS_TOKEN`, and every git
 call inherits it. A mirror clone or fetch the git host answers with a transient failure (a 5xx, a
 dropped connection) is retried after 2s and 5s (qits-1253). A sha the fresh mirror does not hold is
-`SHA_GONE`; anything else that fails is `CLONE_FAILED`.
+`SHA_GONE`; anything else that fails is `CLONE_FAILED`. A stall (curl's low-speed abort, above) is
+never retried.
 
 **Why the worktree is locked (qits-1541).** Every ci-slot container on a target has its own `/work`
 and shares `/cache/git`, so from inside one container every other run's worktree directory is

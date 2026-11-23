@@ -5,7 +5,7 @@
     <parent>
         <groupId>eu.wohlben</groupId>
         <artifactId>qits</artifactId>
-        <version>2026.1123.71526</version>
+        <version>2026.1123.182847</version>
         <relativePath>../pom.xml</relativePath>
     </parent>
 

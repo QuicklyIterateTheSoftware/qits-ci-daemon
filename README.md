@@ -243,11 +243,15 @@ running step's whole process group — SIGTERM, `qits.ci.step-kill-grace-ms`, SI
 still finishes with a `StepFinished`; whatever a finished step left running in its group is killed
 with it, so the next step inherits nothing.
 
-**The ending.** `Close` kills a step still running (its `StepFinished` is still sent), removes the
-worktree — `git worktree unlock`, `git worktree remove --force`, and a delete of the directory and of
-this run's own `worktrees/<id>` for what git refuses (under the mirror's lock again) — flushes the telemetry,
-closes the socket and exits 0. There is no answer frame; qits-ci deletes the lease after the socket
-closes. Every other ending after initialization removes the worktree too.
+**The ending.** `Close` kills a step still running (its `StepFinished` is still sent), flushes the
+telemetry, removes the worktree — `git worktree unlock`, `git worktree remove --force`, and a delete
+of the directory and of this run's own `worktrees/<id>` for what git refuses (under the mirror's
+lock again) — closes the socket and exits 0. There is no answer frame; qits-ci waits for the socket
+to close (bounded by its own `qits.ci.daemon.close-grace-seconds`, 20 by default) and only then ends
+the lease and deletes the run's token. The flush goes first, before the worktree removal, because it
+is what races that window — a large checkout's `worktree remove --force` can itself take seconds and
+used to spend most of the window before the flush ever started (qits-2572). Every other ending after
+initialization removes the worktree too.
 
 A socket that drops after connecting — every lease's does when qits-edge is redeployed — is
 re-dialled with the same token within `qits.ci.reconnect-budget-ms`. The steps keep running; the
@@ -378,15 +382,21 @@ as the run, so there is nothing to rotate.
 already carries the duration and the exit code; and a series per run would churn
 qits-observability's 500-series bucket for nothing.
 
-**When: once, at the ending, bounded.** qits-ci deletes the lease — a SIGKILL, with no grace — once
-the socket closes after `Close`, and ends it the moment an `InitFailed` arrives, so anything sent
-after those races the kill. So every ending flushes **first**: the spans are ended, both buffers
-drained, the final requests sent and their responses awaited — and only then is the socket closed
-(after `Close`) or `InitFailed` handed to it. A `StepFinished` is not an ending any more and does
-not wait for a flush. The flush is bounded by `qits.ci.telemetry-flush-ms` (3000): an unreachable,
-silent or failing collector delays the exit by at most that, and never changes a step's result or
-the exit code. It is a future composed in front of the close, bounded by a Vert.x timer, not a wait
-— the flush's own requests and the socket need the event loop, and nothing parks it. It runs once.
+**When: once, at the ending, bounded.** qits-ci waits for this daemon to close its socket after
+`Close` — bounded by its own `qits.ci.daemon.close-grace-seconds` (20 by default) — before it ends
+the lease and deletes the run's token, and it ends the lease the moment an `InitFailed` arrives, so
+anything sent after either races that window. So every ending flushes **first**, before anything
+else an ending does: the spans are ended, both buffers drained, the final requests sent and their
+responses awaited — and only once that is done (or has timed out) is the worktree removed and the
+socket closed (after `Close`) or `InitFailed` handed to it. Putting the flush first rather than
+behind the worktree removal is the point: a large checkout's `git worktree remove --force` can take
+seconds on its own, and every one of them used to come out of the same grace window the flush now
+gets first (qits-2572). A `StepFinished` is not an ending any more and does not wait for a flush.
+The flush is bounded by `qits.ci.telemetry-flush-ms` (3000): an unreachable, silent or failing
+collector delays the exit by at most that, and never changes a step's result or the exit code. It
+is a future composed in front of the worktree removal and the close, bounded by a Vert.x timer, not
+a wait — the flush's own requests and the socket need the event loop, and nothing parks it. It runs
+once.
 The endings with nothing left to say to the host (exits 3, 4, 6, 7) flush the same way before they
 exit; nothing waits for those, so best effort is the contract. A misconfigured daemon (exit 2) exports nothing, because the
 address may be the thing that is missing.

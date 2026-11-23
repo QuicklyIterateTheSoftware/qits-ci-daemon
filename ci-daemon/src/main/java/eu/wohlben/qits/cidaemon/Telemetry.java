@@ -44,14 +44,18 @@ import org.jboss.logmanager.ExtLogRecord;
  * kept apart ({@link StepOutput}, capped at its latest lines) and emitted only at the flush, so a
  * chatty script cannot displace one line of the daemon's own.
  *
- * <p><b>The flush is the point.</b> qits-ci {@code docker rm -f}s the container the moment the
- * terminal frame arrives, so anything sent after it races a SIGKILL — and the end of a step is
- * exactly what such a batch would hold. {@link DaemonMain} therefore calls {@link #flush} <em>before
- * </em> it transmits {@code StepFinished} or {@code InitFailed}, and waits for it. The flush ends the
- * spans, drains both buffers, sends the final requests and completes when they are answered — or
- * when {@link Settings#flushMillis()} runs out, whichever is first. It never fails, never blocks a
- * thread (it is a future, bounded by a Vert.x timer, so it can be awaited from the event loop its
- * own requests need), and runs once: every later call returns the first one's outcome.
+ * <p><b>The flush is the point.</b> qits-ci waits for this daemon to close its socket after {@code
+ * Close} — bounded by its own {@code qits.ci.daemon.close-grace-seconds} (20 by default) — before
+ * it ends the lease and deletes the run's token, and it ends the lease the moment an {@code
+ * InitFailed} arrives; anything sent after either races that. {@link DaemonMain} therefore calls
+ * {@link #flush} <em>before</em> it removes the worktree, closes the socket, or transmits {@code
+ * InitFailed}, and waits for it, so the daemon's telemetry goes out while the run's token is still
+ * valid rather than racing the worktree removal — seconds, against a large checkout — that used to
+ * sit in front of it (qits-2572). The flush ends the spans, drains both buffers, sends the final
+ * requests and completes when they are answered — or when {@link Settings#flushMillis()} runs out,
+ * whichever is first. It never fails, never blocks a thread (it is a future, bounded by a Vert.x
+ * timer, so it can be awaited from the event loop its own requests need), and runs once: every
+ * later call returns the first one's outcome.
  *
  * <p>Copied and adapted from qits-ci-runner-daemon's {@code Telemetry}; see {@link Otlp} for why
  * the encoding is hand-written and the copy is not a shared library.

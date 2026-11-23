@@ -36,7 +36,7 @@ import org.jboss.logging.Logger;
  *     (RunStep → StepChunk* → StepFinished)*
  *     [ Continue → fetch + checkout in the same worktree (InitProgress*) → Continued
  *         (RunStep{stepIndex from 0} → StepChunk* → StepFinished)* ]
- *     → Close → worktree remove → flush telemetry → exit 0
+ *     → Close → flush telemetry → worktree remove → exit 0
  * </pre>
  *
  * with {@code Heartbeat} underneath from dial to close, {@code InitFailed} standing in for {@code
@@ -89,10 +89,14 @@ import org.jboss.logging.Logger;
  * reconnect budget after it, for the kill and the frame's flight. No step, no hold: the budget is the
  * end, as before, and so is a host that refuses the re-dial ({@link ControlSocket}).
  *
- * <p><b>Telemetry is flushed once, at the ending, before the socket is closed.</b> A {@code
- * StepFinished} no longer ends the container, so there is no reaping to race until qits-ci deletes
- * the lease after {@code Close}; the flush is composed in front of the close for the same reason it
- * used to sit in front of the terminal frame. An {@code InitFailed} is still flushed before it is
+ * <p><b>Telemetry is flushed before the worktree is removed, not just before the socket closes.</b>
+ * qits-ci waits for this daemon to close its socket after {@code Close} — bounded by its own {@code
+ * qits.ci.daemon.close-grace-seconds} (20 by default) — before it ends the lease and deletes the
+ * run's token, so the flush races that grace window rather than the kill it used to. {@link
+ * #teardown} composes the flush in front of everything else an ending does: only once it completes
+ * or times out does the worktree get removed — a possibly-seconds-long {@code git worktree remove
+ * --force} that used to run first and eat into the same window — and only then, when {@code Close}
+ * is what ended the lease, is the socket closed. An {@code InitFailed} is still flushed before it is
  * sent, because the host ends the lease the moment it reads one.
  *
  * <p>A plain class with a plain constructor, not a bean: {@link Main} is the one place that resolves
@@ -869,8 +873,9 @@ public final class DaemonMain implements ControlSocket.Listener {
   }
 
   /**
-   * Every ending after the dial: kill the running step, then — on the lane, behind it — remove the
-   * worktree, flush, close (when the socket is still ours to close) and exit. Runs once.
+   * Every ending after the dial: kill the running step, then — on the lane, behind it — flush
+   * telemetry first, remove the worktree once that completes, close the socket (when it is still
+   * ours to close) and exit. Runs once.
    */
   private void teardown(int code, String rootError, boolean closeSocket) {
     teardown(code, rootError, closeSocket, null);
@@ -892,17 +897,42 @@ public final class DaemonMain implements ControlSocket.Listener {
       workers.execute(running::cancel);
     }
     try {
-      lane.execute(
-          () -> {
-            worktree.remove();
-            String error = rootError != null ? rootError : firstFailure;
-            if (closeSocket) {
-              closeAndFinish(code, error);
-            } else {
-              flushAndFinish(code, why, error);
-            }
-          });
+      lane.execute(() -> flushThenRemoveWorktree(code, rootError, closeSocket, why));
     } catch (java.util.concurrent.RejectedExecutionException e) {
+      finish(code, why);
+    }
+  }
+
+  /**
+   * On the lane, behind the step this ending may have killed: the root span's error is read here,
+   * once that step is done, exactly as before. The flush is a future — nothing on the lane blocks
+   * for it — and only once it completes (or times out) is the worktree removed, back on the lane,
+   * because that is the blocking half and the one {@code GitLock} needs kept off any thread that
+   * might also be touching the mirror. qits-ci waits for this daemon's socket to close before it
+   * ends the lease and deletes the run's token (qits-2572); putting the worktree removal — seconds,
+   * against a large checkout — in front of the flush used to spend most of that window on the part
+   * that does not race anything.
+   */
+  private void flushThenRemoveWorktree(int code, String rootError, boolean closeSocket, String why) {
+    String error = rootError != null ? rootError : firstFailure;
+    telemetry
+        .flush(error)
+        .onComplete(
+            flushed -> {
+              try {
+                lane.execute(() -> removeWorktreeThenFinish(code, closeSocket, why));
+              } catch (java.util.concurrent.RejectedExecutionException e) {
+                finish(code, why);
+              }
+            });
+  }
+
+  /** On the lane: the blocking removal, then the close (when ours) and the exit. */
+  private void removeWorktreeThenFinish(int code, boolean closeSocket, String why) {
+    worktree.remove();
+    if (closeSocket) {
+      socket.close().onComplete(v -> finish(code, null));
+    } else {
       finish(code, why);
     }
   }

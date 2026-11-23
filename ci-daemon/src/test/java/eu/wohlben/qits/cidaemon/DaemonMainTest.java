@@ -1424,6 +1424,57 @@ class DaemonMainTest {
     assertTrue(telemetry.outcome().startsWith("telemetry: submitted "), telemetry::outcome);
   }
 
+  /**
+   * Reproduces qits-2572: the host ends the lease and deletes the run's token moments after this
+   * daemon closes its socket, so a worktree removal placed in front of the flush can eat the whole
+   * window before the flush ever starts. Here the worktree remove sleeps 2 s — a large checkout's
+   * {@code git worktree remove --force} — and the collector starts refusing with 401 (as it would
+   * once qits-ci has deleted the token) 500 ms after the host sends {@code Close}. With the flush
+   * first, as {@link DaemonMain#teardown} now does it, the flush's requests land in that 500 ms
+   * window and succeed; with the old order (worktree first) they would not start until 2 s had
+   * passed, by when the collector is already refusing, and the spans would never arrive.
+   */
+  @Test
+  void theFinalFlushRacesTheCollectorRefusingRatherThanASlowWorktreeRemoval() throws Exception {
+    FakeCollector collector = collector();
+    ScriptedWorktree worktree = worktree(() -> MirrorWorktree.Preparation.READY);
+    worktree.removeDelayMillis = 2_000;
+    Host host =
+        host(
+            (h, message) -> {
+              h.reply(message, "echo lease root; exit 0");
+              if (message instanceof StepFinished) {
+                // Close follows right behind this, once the script above returns — see
+                // Host.closeAfterStep. 500 ms is the window qits-ci's close-grace leaves for the
+                // flush once the socket closes; the worktree removal above is deliberately longer.
+                vertx.setTimer(500, id -> collector.status = 401);
+              }
+            });
+    Telemetry telemetry = telemetry(collector.endpoint(), 5_000);
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
+
+    int code =
+        withTelemetryHandler(
+            telemetry,
+            logged,
+            () ->
+                runDaemon(tokenEnv(host.url("/ci/daemon")), worktree, telemetry)
+                    .get(30, TimeUnit.SECONDS));
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    assertEquals(1, worktree.removals.get(), "the worktree was still removed, exactly once");
+    assertTrue(
+        logged.stream().anyMatch(l -> l.contains("ci-daemon received Close")),
+        () -> "no 'received Close' line in " + logged);
+    List<OtlpDecode.Span> spans = collector.spans();
+    assertEquals(
+        List.of(Spans.ROOT, "dial", "checkout", "script"),
+        spans.stream().map(OtlpDecode.Span::name).toList(),
+        () -> "the flush did not reach the collector before it started refusing: " + spans);
+    assertTrue(telemetry.outcome().startsWith("telemetry: submitted "), telemetry::outcome);
+  }
+
   @Test
   void aCollectorThatNeverAnswersDelaysTheExitByAtMostTheFlushBoundAndChangesNothing()
       throws Exception {
@@ -1750,6 +1801,10 @@ class DaemonMainTest {
     private final java.util.function.Supplier<MirrorWorktree.Preparation> prepare;
     final AtomicInteger removals = new AtomicInteger();
 
+    /** How long {@link #remove()} sleeps before returning — a large checkout's `git worktree
+     * remove --force`, slow enough for a test to prove what races it. 0 unless a test sets it. */
+    volatile long removeDelayMillis;
+
     ScriptedWorktree(java.util.function.Supplier<MirrorWorktree.Preparation> prepare) {
       this.prepare = prepare;
     }
@@ -1788,6 +1843,14 @@ class DaemonMainTest {
 
     @Override
     public void remove() {
+      long delay = removeDelayMillis;
+      if (delay > 0) {
+        try {
+          Thread.sleep(delay);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
       removals.incrementAndGet();
     }
 

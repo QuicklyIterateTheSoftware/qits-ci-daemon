@@ -24,6 +24,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -244,20 +247,24 @@ class BuilderGateTest {
             3,
             Map.of("BUILDKIT_HOST", BUILDER, "QITS_CI_BUILDER_GATE_DIR", gateDir.toString()));
 
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
     StepFinished finished =
-        new StepProcess(
-                work,
-                request,
-                emitted::add,
-                new AtomicLong(),
-                8192,
-                100,
-                2000,
-                "bash",
-                true,
-                gate,
-                100)
-            .run();
+        withLogCapture(
+            logged,
+            () ->
+                new StepProcess(
+                        work,
+                        request,
+                        emitted::add,
+                        new AtomicLong(),
+                        8192,
+                        100,
+                        2000,
+                        "bash",
+                        true,
+                        gate,
+                        100)
+                    .run());
     releaser.join();
 
     String err;
@@ -276,6 +283,51 @@ class BuilderGateTest {
     assertTrue(err.contains("[step clock paused: waiting for builder " + BUILDER + " since "), err);
     assertTrue(err.contains("[step clock resumed: waited "), err);
     assertTrue(Files.readString(log).contains("build the-image"));
+    // One line per transition, not one per poll tick of the shared buildkitd queue.
+    assertEquals(
+        1,
+        logged.stream()
+            .filter(
+                l -> l.contains("ci-daemon step 0 paused its clock: waiting for builder"))
+            .count(),
+        () -> "logged: " + logged);
+    assertEquals(
+        1,
+        logged.stream()
+            .filter(l -> l.contains("ci-daemon step 0 resumed its clock after"))
+            .count(),
+        () -> "logged: " + logged);
+  }
+
+  /**
+   * Every INFO-and-above record this module's loggers emit while {@code body} runs, appended to
+   * {@code logged} (qits-2522).
+   */
+  private static <T> T withLogCapture(List<String> logged, Supplier<T> body) {
+    java.util.logging.Logger root = java.util.logging.Logger.getLogger("");
+    Handler capture =
+        new Handler() {
+          @Override
+          public void publish(LogRecord record) {
+            if (record.getLoggerName() != null
+                && record.getLoggerName().startsWith("eu.wohlben.qits.cidaemon")
+                && record.getLevel().intValue() >= java.util.logging.Level.INFO.intValue()) {
+              logged.add(new java.util.logging.SimpleFormatter().formatMessage(record));
+            }
+          }
+
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    root.addHandler(capture);
+    try {
+      return body.get();
+    } finally {
+      root.removeHandler(capture);
+    }
   }
 
   // --- helpers

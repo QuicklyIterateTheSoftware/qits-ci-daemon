@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jboss.logging.Logger;
 
 /**
  * The step's script, running as this daemon's child. {@code <shell> -c <script>} with the checkout as
@@ -68,6 +69,8 @@ import java.util.regex.Pattern;
  * directory says, so a forged marker buys at most the cap the shim itself would have waited.
  */
 public final class StepProcess implements Step {
+
+  private static final Logger LOG = Logger.getLogger(StepProcess.class);
 
   private final Path workDir;
   private final RunStep request;
@@ -311,6 +314,11 @@ public final class StepProcess implements Step {
             "[step clock: builder wait cap of "
                 + waitMaxSeconds
                 + "s reached; the clock runs again]\n");
+        // One line, not one per poll: the cap is reached once per pause, and the pause itself
+        // already got its own line below.
+        LOG.infof(
+            "ci-daemon step %d builder wait cap of %ds reached: its clock runs again",
+            request.stepIndex(), waitMaxSeconds);
         pausedFor = null;
       }
       String builder = capReached ? null : liveMarker(started, clockDir.get());
@@ -324,6 +332,9 @@ public final class StepProcess implements Step {
                 + " since "
                 + Instant.now().truncatedTo(ChronoUnit.SECONDS)
                 + "]\n");
+        LOG.infof(
+            "ci-daemon step %d paused its clock: waiting for builder %s",
+            request.stepIndex(), builder);
       } else if (builder == null && pausedFor != null) {
         resumed(now - pauseStarted, pausedFor, budget - spent);
         pausedFor = null;
@@ -335,6 +346,9 @@ public final class StepProcess implements Step {
   }
 
   private void resumed(long waitedNanos, String builder, long leftNanos) {
+    LOG.infof(
+        "ci-daemon step %d resumed its clock after %s waiting for builder %s",
+        request.stepIndex(), minutesSeconds(waitedNanos), builder);
     emitChunk(
         Stream.ERR,
         "[step clock resumed: waited "

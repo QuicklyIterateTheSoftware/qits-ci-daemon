@@ -197,6 +197,39 @@ class DaemonMainTest {
   }
 
   @Test
+  void aHealthyLeaseLogsItsAckWorktreeAndEachStepBeyondAwaitingAck() throws Exception {
+    // qits-2522: nothing on this path logged at INFO past "awaiting Ack", so a person reading the
+    // container log of a healthy build saw the same line a hung one shows.
+    Host host = host((h, message) -> h.reply(message, "exit 7"));
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
+
+    int code =
+        withTelemetryHandler(
+            Telemetry.off(),
+            logged,
+            () -> runDaemon(host.url("/ci/daemon"), ready(), 30).get(30, TimeUnit.SECONDS));
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    List<String> lifecycle =
+        logged.stream()
+            .filter(
+                line ->
+                    line.contains("ci-daemon registered as")
+                        || line.contains("ci-daemon acknowledged by the host")
+                        || line.contains("ci-daemon worktree ready")
+                        || line.contains("ci-daemon running step")
+                        || line.contains("ci-daemon step 0 finished"))
+            .toList();
+    assertEquals(5, lifecycle.size(), () -> "logged: " + logged);
+    assertTrue(lifecycle.get(0).contains("awaiting Ack"), lifecycle::toString);
+    assertTrue(lifecycle.get(1).contains("acknowledged by the host"), lifecycle::toString);
+    assertTrue(lifecycle.get(2).contains("worktree ready"), lifecycle::toString);
+    assertTrue(lifecycle.get(3).contains("running step 0"), lifecycle::toString);
+    assertTrue(lifecycle.get(4).contains("finished: exit 7"), lifecycle::toString);
+  }
+
+  @Test
   void anAckCarryingACapabilityVersionThisBinaryDoesNotKnowEndsTheProcessNonzero()
       throws Exception {
     Host host =

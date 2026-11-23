@@ -19,6 +19,9 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
@@ -305,8 +308,10 @@ class StepProcessTest {
             + "rm -f \"$QITS_CI_STEP_CLOCK_DIR/wait-$$\"\n"
             + "sleep 1\n"
             + "exit 0";
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
 
-    StepFinished finished = runClocked(new RunStep("c1", 3, script, 2, Map.of()), 60);
+    StepFinished finished =
+        withLogCapture(logged, () -> runClocked(new RunStep("c1", 3, script, 2, Map.of()), 60));
 
     assertFalse(finished.timedOut(), () -> "timed out; stderr was: " + textOf(Stream.ERR));
     assertEquals(0, finished.exitCode());
@@ -318,6 +323,20 @@ class StepProcessTest {
     Path clockDir = Path.of(Files.readString(workDir.resolve("clock-dir")).strip());
     assertTrue(clockDir.getFileName().toString().endsWith("-3"), "the dir names the step index");
     assertFalse(Files.exists(clockDir), "the step's clock directory goes with the step");
+    // One line per transition, never per poll — the container log is what qits-2522 is about.
+    assertEquals(
+        1,
+        logged.stream()
+            .filter(
+                l -> l.contains("ci-daemon step 3 paused its clock: waiting for builder"))
+            .count(),
+        () -> "logged: " + logged);
+    assertEquals(
+        1,
+        logged.stream()
+            .filter(l -> l.contains("ci-daemon step 3 resumed its clock after"))
+            .count(),
+        () -> "logged: " + logged);
   }
 
   @Test
@@ -343,9 +362,11 @@ class StepProcessTest {
     // is what bounds it: 1s paused, then the 2s deadline runs out at about 3s.
     String script =
         "echo tcp://builder:1234 > \"$QITS_CI_STEP_CLOCK_DIR/wait-$$\"\n" + "sleep 10\n" + "exit 0";
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
 
     long startedAt = System.nanoTime();
-    StepFinished finished = runClocked(new RunStep("c1", 0, script, 2, Map.of()), 1);
+    StepFinished finished =
+        withLogCapture(logged, () -> runClocked(new RunStep("c1", 0, script, 2, Map.of()), 1));
     long elapsedMillis = (System.nanoTime() - startedAt) / 1_000_000L;
 
     assertTrue(finished.timedOut());
@@ -355,6 +376,20 @@ class StepProcessTest {
     assertTrue(err.contains("[step clock paused: waiting for builder tcp://builder:1234"), err);
     assertTrue(
         err.contains("[step clock: builder wait cap of 1s reached; the clock runs again]"), err);
+    // One line per transition: the pause and the cap each log once, never once per poll tick.
+    assertEquals(
+        1,
+        logged.stream()
+            .filter(
+                l -> l.contains("ci-daemon step 0 paused its clock: waiting for builder"))
+            .count(),
+        () -> "logged: " + logged);
+    assertEquals(
+        1,
+        logged.stream()
+            .filter(l -> l.contains("ci-daemon step 0 builder wait cap of 1s reached"))
+            .count(),
+        () -> "logged: " + logged);
   }
 
   @Test
@@ -391,6 +426,37 @@ class StepProcessTest {
   }
 
   // --- helpers ------------------------------------------------------------------------------------
+
+  /**
+   * Every INFO-and-above record this module's loggers emit while {@code body} runs, appended to
+   * {@code logged} — the same lines a {@code docker logs} tail would show (qits-2522).
+   */
+  private static <T> T withLogCapture(List<String> logged, Supplier<T> body) {
+    java.util.logging.Logger root = java.util.logging.Logger.getLogger("");
+    Handler capture =
+        new Handler() {
+          @Override
+          public void publish(LogRecord record) {
+            if (record.getLoggerName() != null
+                && record.getLoggerName().startsWith("eu.wohlben.qits.cidaemon")
+                && record.getLevel().intValue() >= java.util.logging.Level.INFO.intValue()) {
+              logged.add(new java.util.logging.SimpleFormatter().formatMessage(record));
+            }
+          }
+
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    root.addHandler(capture);
+    try {
+      return body.get();
+    } finally {
+      root.removeHandler(capture);
+    }
+  }
 
   /** A step on the paused clock: its clock directories under the temp dir, a 100ms tick. */
   private StepFinished runClocked(RunStep request, long waitMaxSeconds) {

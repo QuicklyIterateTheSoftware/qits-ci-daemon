@@ -479,8 +479,10 @@ public final class DaemonMain implements ControlSocket.Listener {
     }
     hostCapability = ack.capabilityVersion();
     java.util.List<RunStep> parked = null;
+    boolean firstAck;
     synchronized (this) {
-      if (acked.compareAndSet(false, true)) {
+      firstAck = acked.compareAndSet(false, true);
+      if (firstAck) {
         endSpan(dialSpan, null);
         // Confirms host→daemon delivery, which Hello never did — see AckReceived's javadoc. Fired
         // before the worktree is made and best-effort. Only for the first Ack: the one a reconnect
@@ -496,6 +498,17 @@ public final class DaemonMain implements ControlSocket.Listener {
         beforeAck.clear();
         parked.forEach(this::enqueue);
       }
+    }
+    // The only lines a healthy lease's container log carries past "awaiting Ack" — a person
+    // reading `docker logs` on one otherwise sees nothing again until the step output starts
+    // (qits-2522), which took three healthy builds for hung ones.
+    if (firstAck) {
+      LOG.infof(
+          "ci-daemon acknowledged by the host (capability %d); preparing the worktree",
+          ack.capabilityVersion());
+    } else {
+      // A reconnect re-admitting this launch: the worktree already exists, nothing more to prepare.
+      LOG.infof("ci-daemon re-acknowledged by the host (capability %d)", ack.capabilityVersion());
     }
     if (parked != null && !parked.isEmpty()) {
       LOG.infof(
@@ -536,6 +549,7 @@ public final class DaemonMain implements ControlSocket.Listener {
     }
     checkout.end();
     ready = true;
+    LOG.infof("ci-daemon worktree ready at %s (%s)", env.sha(), env.branch());
     synchronized (outbox) {
       initializedSent = true;
       deliver(new Initialized());
@@ -698,6 +712,7 @@ public final class DaemonMain implements ControlSocket.Listener {
         lastStepIndex = -1;
       }
       span.end();
+      LOG.infof("ci-daemon worktree ready at %s (%s)", next.sha(), next.branch());
       answerContinue(new Continued(next.runId()));
     } finally {
       synchronized (this) {
@@ -784,12 +799,24 @@ public final class DaemonMain implements ControlSocket.Listener {
               deliver(message);
             });
     step = running;
+    LOG.infof("ci-daemon running step %d (%s)", request.stepIndex(), request.correlationId());
+    long startedAtNanos = System.nanoTime();
     StepFinished finished;
     try {
       finished = running.run();
     } finally {
       step = null;
     }
+    String elapsed = StepProcess.minutesSeconds(System.nanoTime() - startedAtNanos);
+    String outcome;
+    if (finished.timedOut()) {
+      outcome = "timed out";
+    } else if (cancelRequested) {
+      outcome = "cancelled";
+    } else {
+      outcome = "exit " + finished.exitCode();
+    }
+    LOG.infof("ci-daemon step %d finished: %s after %s", request.stepIndex(), outcome, elapsed);
     String why = failure(finished);
     script.attribute("qits.ci.exit_code", (long) finished.exitCode());
     script.attribute("qits.ci.timed_out", finished.timedOut());

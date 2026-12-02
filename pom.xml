@@ -15,7 +15,7 @@
          keep. -->
     <groupId>eu.wohlben</groupId>
     <artifactId>qits</artifactId>
-    <version>2026.1123.182847</version>
+    <version>2026.1202.211153</version>
     <packaging>pom</packaging>
 
     <modules>

@@ -83,12 +83,27 @@ ARG QITS_DOMAIN=wohlben.eu
 # green build and one INFO line. The `sbom` stage's COPY then fails on a file nothing wrote. The
 # spelling matters too: a bare -DskipNotDeployed=false is silently ignored, and only the
 # cyclonedx.-prefixed property reaches the plugin.
+#
+# --- the Maven cache (qits-3025) ------------------------------------------------------------------
+# Downloads are kept between builds in a cache mount, so a build fetches only what is new. The local
+# repository is SPLIT: downloads go to `repository/cached/` (the mount, shared by every build on the
+# node) and anything this build installs goes to `repository/installed/`, which is not mounted and
+# is thrown away with the layer. So nothing a build installs can reach the shared cache.
+# Builds on one node use the mount at the same time, so the resolver takes file locks, kept inside
+# the mount so that all builds see the same lock files. Timeouts are in `.mvn/maven.config`.
+# This is temporary: the shared cache goes again when the node Maven mirror lands (qits-3027).
 RUN --mount=type=secret,id=qits-client-id \
     --mount=type=secret,id=qits-client-secret \
+    --mount=type=cache,id=qits-maven-cached,target=/root/.m2/repository/cached \
     export QITS_MAVEN_AUTH_USR="$(cat /run/secrets/qits-client-id 2>/dev/null || true)"; \
     export QITS_MAVEN_AUTH_PSW="$(cat /run/secrets/qits-client-secret 2>/dev/null || true)"; \
     export QITS_MAVEN_CENTRAL_URL="https://mirror.qits.$QITS_DOMAIN/mirror/maven/central"; \
     ./mvnw -B -ntp -s .qits-maven-settings.xml -pl ci-daemon -am package -Dnative -DskipTests \
+      -Daether.enhancedLocalRepository.split=true \
+      -Daether.enhancedLocalRepository.splitRemoteRepository=true \
+      -Daether.syncContext.named.factory=file-lock \
+      -Daether.syncContext.named.nameMapper=file-gav \
+      -Daether.syncContext.named.basedir.locksDir=/root/.m2/repository/cached/.locks \
       -Dquarkus.native.container-build=false \
       org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeBom \
       -DoutputFormat=json -DoutputName=sbom -DschemaVersion=1.6 \

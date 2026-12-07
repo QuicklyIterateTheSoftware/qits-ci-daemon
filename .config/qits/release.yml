@@ -25,7 +25,7 @@ release-request:
       # THE ADDRESS IS CODE (qits-731): Maven Central through qits-mirror's cache. `wohlben.eu`
       # covers a qits-ci too old to inject $QITS_DOMAIN.
       qits_domain=${QITS_DOMAIN:-wohlben.eu}
-      export QITS_MAVEN_CENTRAL_URL="https://mirror.qits.$qits_domain/mirror/maven/central"
+      export QITS_MAVEN_CENTRAL_URL="${QITS_MAVEN_CENTRAL_URL:-https://mirror.qits.$qits_domain/mirror/maven/central}"
       ./mvnw -B -ntp -s .qits-maven-settings.xml verify
 
   - image: qits/build-images/ci-base:latest
@@ -168,7 +168,7 @@ release:
       # THE ADDRESSES ARE CODE (qits-731). `wohlben.eu` covers a qits-ci too old to inject
       # $QITS_DOMAIN.
       qits_domain=${QITS_DOMAIN:-wohlben.eu}
-      QITS_MAVEN_CENTRAL_URL="https://mirror.qits.$qits_domain/mirror/maven/central" \
+      QITS_MAVEN_CENTRAL_URL="${QITS_MAVEN_CENTRAL_URL:-https://mirror.qits.$qits_domain/mirror/maven/central}" \
       ./mvnw -B -ntp -s .qits-maven-settings.xml -pl ci-daemon-protocol -DskipTests \
         -Dqits.maven.repository.url="https://registry.qits.$qits_domain/artifacts/maven/maven" \
         org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeBom \

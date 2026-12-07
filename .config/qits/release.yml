@@ -170,6 +170,6 @@ release:
       qits_domain=${QITS_DOMAIN:-wohlben.eu}
       QITS_MAVEN_CENTRAL_URL="${QITS_MAVEN_CENTRAL_URL:-https://mirror.qits.$qits_domain/mirror/maven/central}" \
       ./mvnw -B -ntp -s .qits-maven-settings.xml -pl ci-daemon-protocol -DskipTests \
-        -Dqits.maven.repository.url="https://registry.qits.$qits_domain/artifacts/maven/maven" \
+        -Dqits.maven.repository.url="${QITS_MAVEN_REPOSITORY_URL:-https://registry.qits.$qits_domain/artifacts/maven/maven}" \
         org.cyclonedx:cyclonedx-maven-plugin:2.9.1:makeBom \
         -DoutputFormat=json -DoutputName=sbom -DschemaVersion=1.6

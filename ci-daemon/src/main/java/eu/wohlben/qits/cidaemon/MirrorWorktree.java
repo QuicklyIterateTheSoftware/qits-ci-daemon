@@ -10,9 +10,12 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -32,24 +35,33 @@ import org.jboss.logging.Logger;
  * The run's checkout: a worktree of a warm bare mirror on the target, rather than a clone per step.
  *
  * <pre>
+ *   every git below runs as  git [-C dir] -c core.hooksPath=/dev/null -c core.fsmonitor=false …
+ *   with GIT_NO_REPLACE_OBJECTS=1 in its environment (qits-3505)
  *   every 10 s until it returns, an InitProgress{phase, bytes} snapshot (qits-2539):
  *   [LOCK_WAIT] flock &lt;cache&gt;/&lt;projectId&gt;/&lt;repoName&gt;.lock, then under it:
- *     [MIRROR_CLONE] git -c http.lowSpeed… clone --mirror (first use)
+ *     an existing mirror is checked (qits-3505): config keys allowlisted, read with
+ *         git config --file &lt;mirror&gt;/config --list --name-only; remote.origin.url the run's;
+ *         no hook but *.sample; no refs/replace/*; no info/grafts
+ *       — any deviation: warn, delete it (its worktrees/ kept aside) and clone it again
+ *     [MIRROR_CLONE] git -c http.lowSpeed… clone --mirror (first use, or a discarded one)
  *     | [MIRROR_FETCH] git -c http.lowSpeed… fetch --prune origin (every later one)
  *                    (both bounded by the mirror-sync timeout, 30 min; a stall is not retried)
  *     [WORKTREE] expire locked qits-ci entries older than the bound;
  *                git worktree prune --expire &lt;bound&gt;
  *     git worktree add --lock --reason "qits-ci run &lt;runId&gt; &lt;ISO instant&gt;" --detach
  *         &lt;work&gt;/&lt;runId&gt; &lt;sha&gt;
- *     git submodule init + sync, each url set to the sibling beside the run's origin
- *                                         (they write the mirror's shared config)
+ *     git submodule init + sync, each url set to the sibling beside the run's origin,
+ *         any update mode init copied from .gitmodules unset (they write the mirror's shared
+ *         config)
  *   [SUBMODULES] then, for every submodule, at most 8 at once (qits-2310), all waited for:
- *     its own mirror, cloned under its own lock if missing (the mirror-sync bound again)
+ *     its own mirror, under its own lock: checked as above, cloned if missing or discarded
+ *         (the mirror-sync bound again)
  *     git -c submodule.&lt;name&gt;.url=&lt;sibling&gt; submodule update --init --depth 50
  *         [--reference &lt;its mirror&gt;] -- &lt;path&gt;    (transient failures retried)
  *     the first failure stops the ones not yet started; the running ones finish
  *   on Continue (qits-732), the lease's next run in the same worktree, snapshots again:
- *     [LOCK_WAIT] then under the lock, [MIRROR_FETCH]:
+ *     [LOCK_WAIT] then under the lock, the mirror checked as above ([MIRROR_CLONE] when it
+ *                 is discarded), then [MIRROR_FETCH]:
  *                     git fetch origin +refs/tags/&lt;branch&gt;:refs/tags/&lt;branch&gt;
  *                     | git fetch origin &lt;sha&gt;          (skipped when the mirror has it)
  *     [WORKTREE] git checkout --force --detach &lt;sha&gt;   (no clean: target/ stays warm)
@@ -126,6 +138,29 @@ import org.jboss.logging.Logger;
  * low-speed abort ({@link #LOW_SPEED_LIMIT_BYTES}) so that a link that stops moving ends the run in
  * five minutes, not thirty. The listener is handed in by {@link DaemonMain}, which alone decides
  * whether a snapshot goes on the wire; this class only reports.
+ *
+ * <p><b>Why the daemon's git trusts nothing in the mirror (qits-3505).</b> A step's script shares
+ * {@code /cache/git} read-write with this daemon and runs as the same user, so a previous lease —
+ * of any repository on the target — can write into a mirror: a {@code hooks/post-checkout} or
+ * {@code hooks/reference-transaction}, a {@code core.fsmonitor}, a {@code
+ * submodule.<name>.update=!cmd}, an {@code include.path}, a {@code credential.helper}, a {@code
+ * url.*.insteadOf}. Every one of them would then run, or redirect, inside the next lease's
+ * daemon git — the one whose environment carries that lease's {@code QITS_TOKEN}. And a planted
+ * {@code refs/replace/<sha>} makes {@code checkout <sha>} silently check out another tree while
+ * {@code HEAD} still prints {@code <sha>}. Two layers answer it. The ones git would execute with no
+ * configuration at all — hooks, and the fsmonitor a config names — are switched off on the command
+ * line of every git this class runs ({@link #ISOLATION}), and replace refs are ignored through the
+ * environment ({@link #ISOLATION_ENV}); that lives in {@link #git} and {@link #networkGit} so no
+ * call site can forget it. Everything else is configuration, and configuration cannot be switched
+ * off key by key, so an existing mirror is trusted only if its config holds nothing but what {@code
+ * clone --mirror} and {@code submodule init}/{@code sync} themselves write ({@link #tampering}).
+ * Anything else is not repaired but discarded and cloned again: a repair would have to know every
+ * vector, an allowlist only has to know what git writes. Its {@code worktrees/} is carried across
+ * the re-clone, because the other live runs on the target — and on a {@code Continue}, this run —
+ * hang off it (qits-1541's reason, again). The check reads the config with {@code --file}, never
+ * git's own lookup, which would follow the very {@code include.path} it is looking for. What it
+ * cannot close is the window between the check and a later command, since a step's script never
+ * takes the lock; the command-line layer is what holds inside that window.
  *
  * <p><b>Credentials</b> are the bootstrap's, exactly as for the old clone: the bootstrap writes a git
  * credential helper that answers with {@code $QITS_TOKEN}, and every git invocation here inherits
@@ -250,6 +285,45 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
 
   /** The project directory of an id-addressed run, whose (projectId, repoName) pair is empty. */
   static final String ID_ADDRESSED = "_by-id";
+
+  /**
+   * Before the subcommand of every git this class runs (qits-3505): no hook and no fsmonitor,
+   * whatever the mirror's config or {@code hooks/} say. {@code /dev/null} as the hooks directory
+   * because git then finds no hook of any name in it; {@code core.fsmonitor=false} because a
+   * command there is run by every index-reading command — the checkout, the worktree add.
+   * Command-line {@code -c} reaches git's own children (the submodule update's clone) through
+   * {@code GIT_CONFIG_PARAMETERS}, and overrides the files, which is the whole point.
+   */
+  static final List<String> ISOLATION =
+      List.of("-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false");
+
+  /**
+   * In the environment of every git this class runs (qits-3505): a planted {@code
+   * refs/replace/<sha>} would otherwise make {@code checkout <sha>} write another commit's tree
+   * under {@code <sha>}'s name. The environment rather than {@code --no-replace-objects} because it
+   * reaches git's children too, and because it is one place, not one per subcommand.
+   */
+  static final Map<String, String> ISOLATION_ENV = Map.of("GIT_NO_REPLACE_OBJECTS", "1");
+
+  /**
+   * The only keys a trusted mirror's config may hold (qits-3505), besides {@code
+   * submodule.<name>.url} and {@code submodule.<name>.active}: what {@code clone --mirror} writes
+   * (git 2.39 on Linux: the first three {@code core} keys and the three {@code remote.origin} ones;
+   * {@code core.logallrefupdates} is what it writes for a non-bare clone and names no command). Not
+   * {@code core.ignorecase} or {@code core.precomposeunicode}: git writes those only on a
+   * case-insensitive or macOS filesystem, never on a target's {@code /cache}. Not {@code
+   * submodule.<name>.update}, which {@code submodule init} copies from {@code .gitmodules} but
+   * which can be {@code !command} — this class unsets the copy instead.
+   */
+  private static final Set<String> MIRROR_CONFIG_KEYS =
+      Set.of(
+          "core.repositoryformatversion",
+          "core.filemode",
+          "core.bare",
+          "core.logallrefupdates",
+          "remote.origin.url",
+          "remote.origin.fetch",
+          "remote.origin.mirror");
 
   private final Path cacheRoot;
   private final Path workRoot;
@@ -485,6 +559,7 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
         if (!sync.ok()) {
           return new Preparation(InitFailed.Reason.CLONE_FAILED, tail(sync.output()));
         }
+        unsetUpdateModes(target);
         submodules = new ArrayList<>();
         for (Submodule found : submodules(target)) {
           String sibling =
@@ -718,6 +793,17 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     }
     Map<String, String> gitEnv = env == null ? Map.of() : env;
     try (GitLock lock = GitLock.acquire(mirrorDir.resolveSibling(lockName(mirrorDir)))) {
+      // qits-3505: the first run's own steps had the mirror for as long as they ran, so "the sha
+      // is already there" is believed only of a mirror that passes the check; one that does not
+      // is cloned again from the origin, with the new run's token.
+      if (!trusted(mirrorDir, repositoryUrl)) {
+        CommandRunner.Result cloned = cloneMirror(mirrorDir, repositoryUrl, gitEnv, progress);
+        if (!cloned.ok()) {
+          return new Continuation(
+              ContinueFailed.Reason.FETCH_FAILED,
+              tail("the mirror could not be cloned again. " + failureDetail(cloned.output())));
+        }
+      }
       progress.enter(InitProgress.Phase.MIRROR_FETCH);
       if (!hasCommit(mirrorDir, sha)) {
         StringBuilder said = new StringBuilder();
@@ -939,39 +1025,237 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
   }
 
   /**
-   * Clone the mirror on first use, fetch it on every later one; transient failures retried, a
-   * stall not (see {@link #STALLED}). Both run under the mirror-sync bound with stall detection
-   * ({@link #networkGit}). {@code progress}, when given, is moved to {@link
-   * InitProgress.Phase#MIRROR_CLONE} or {@link InitProgress.Phase#MIRROR_FETCH} — given for the
-   * run's own mirror only, since a submodule's is made while the phase already says SUBMODULES.
+   * Clone the mirror on first use — or when {@link #trusted} discarded it — and fetch it on every
+   * later one; transient failures retried, a stall not (see {@link #STALLED}). Both run under the
+   * mirror-sync bound with stall detection ({@link #networkGit}). {@code progress}, when given, is
+   * moved to {@link InitProgress.Phase#MIRROR_CLONE} or {@link InitProgress.Phase#MIRROR_FETCH}.
+   * Called under the mirror's lock.
+   *
+   * <p>No {@code remote set-url} any more (qits-3505): the url is part of what {@link #trusted}
+   * checks, so a mirror that answers to another one is cloned again rather than re-pointed — a
+   * planted url is a tampered mirror like any other, and the same repository is no longer
+   * addressed differently from one plane to the next.
    */
   private CommandRunner.Result syncMirror(Path mirrorDir, String url, SetupProgress progress)
       throws IOException {
-    boolean exists = Files.isRegularFile(mirrorDir.resolve("HEAD"));
-    if (exists) {
-      // The url is set every time: it is the run's, and the same repository may be addressed
-      // differently from one plane to the next. The mirror's identity is its path, not its url.
-      git(mirrorDir, "remote", "set-url", "origin", url);
+    if (trusted(mirrorDir, url)) {
       if (progress != null) {
         progress.enter(InitProgress.Phase.MIRROR_FETCH);
       }
       return withRetry(
           () -> networkGit(Map.of(), mirrorDir, "fetch", "--prune", "origin"), null);
     }
+    return cloneMirror(mirrorDir, url, Map.of(), progress);
+  }
+
+  /**
+   * {@code git clone --mirror}, under the mirror's lock, into a {@code mirrorDir} that does not
+   * exist. A {@code worktrees/} that {@link #discard} kept aside is moved into the new mirror once
+   * the clone succeeded, and dropped when it did not: a mirror directory holding only {@code
+   * worktrees/} has no {@code HEAD}, and the next run's clone would refuse the non-empty directory.
+   */
+  private CommandRunner.Result cloneMirror(
+      Path mirrorDir, String url, Map<String, String> env, SetupProgress progress)
+      throws IOException {
     Files.createDirectories(mirrorDir.getParent());
     if (progress != null) {
       progress.enter(InitProgress.Phase.MIRROR_CLONE);
     }
     // `--` so a url beginning with a dash is a positional, never an option.
-    return withRetry(
-        () -> networkGit(Map.of(), null, "clone", "--mirror", "--", url, mirrorDir.toString()),
-        mirrorDir);
+    CommandRunner.Result cloned =
+        withRetry(
+            () -> networkGit(env, null, "clone", "--mirror", "--", url, mirrorDir.toString()),
+            mirrorDir);
+    Path kept = keptWorktrees(mirrorDir);
+    if (Files.exists(kept, LinkOption.NOFOLLOW_LINKS)) {
+      if (cloned.ok() && !Files.exists(mirrorDir.resolve("worktrees"), LinkOption.NOFOLLOW_LINKS)) {
+        Files.move(kept, mirrorDir.resolve("worktrees"));
+      } else {
+        deleteRecursively(kept);
+      }
+    }
+    return cloned;
   }
 
   /**
-   * A submodule's own mirror for {@code --reference}: used when present, cloned under its own lock
-   * when not. Null — no reference, a full fetch from the remote — when its name cannot be a path
-   * segment or its clone failed; a missing reference makes the update slower, never wrong.
+   * Whether the mirror is there and may be used (qits-3505); when it is there but {@link
+   * #tampering} names something, it is {@link #discard}ed first, so false always means "clone it".
+   * Called under the mirror's lock.
+   */
+  private boolean trusted(Path mirrorDir, String url) throws IOException {
+    if (!Files.isRegularFile(mirrorDir.resolve("HEAD"), LinkOption.NOFOLLOW_LINKS)) {
+      return false;
+    }
+    String tampered = tampering(mirrorDir, url);
+    if (tampered == null) {
+      return true;
+    }
+    discard(mirrorDir, tampered);
+    return false;
+  }
+
+  /**
+   * The first thing in an existing mirror that neither {@code clone --mirror} nor this class wrote,
+   * or null when there is none (qits-3505). The config is read with {@code --file}, so an {@code
+   * include.path} is listed as a key rather than followed; the hooks, grafts and replace refs are
+   * looked at even though {@link #ISOLATION} and {@link #ISOLATION_ENV} already neutralise them,
+   * because a mirror somebody wrote a hook into is a mirror somebody wrote into, and what else they
+   * wrote is not this method's to guess. The answer names a key or a path, never a value, and is cut
+   * to printable characters: it is a log line about untrusted bytes.
+   */
+  String tampering(Path mirrorDir, String url) {
+    Path config = mirrorDir.resolve("config");
+    if (!Files.isRegularFile(config, LinkOption.NOFOLLOW_LINKS)) {
+      return "config is not a regular file";
+    }
+    CommandRunner.Result keys =
+        git(mirrorDir, "config", "--file", config.toString(), "--list", "--name-only");
+    if (!keys.ok()) {
+      return "config cannot be read: " + printable(keys.output());
+    }
+    for (String key : keys.output().split("\n")) {
+      if (!key.isBlank() && !mirrorConfigKey(key.strip())) {
+        return "config key " + printable(key.strip());
+      }
+    }
+    CommandRunner.Result origin =
+        git(mirrorDir, "config", "--file", config.toString(), "--get-all", "remote.origin.url");
+    String[] origins = origin.ok() ? origin.output().strip().split("\n") : new String[0];
+    if (origins.length != 1 || !sameRepository(origins[0], url)) {
+      return "remote.origin.url is not the run's repository url";
+    }
+    Path hooks = mirrorDir.resolve("hooks");
+    if (Files.exists(hooks, LinkOption.NOFOLLOW_LINKS)) {
+      if (!Files.isDirectory(hooks, LinkOption.NOFOLLOW_LINKS)) {
+        return "hooks is not a directory";
+      }
+      try (Stream<Path> entries = Files.list(hooks)) {
+        for (Path entry : entries.toList()) {
+          String name = entry.getFileName().toString();
+          if (!name.endsWith(".sample")) {
+            return "hooks/" + printable(name);
+          }
+        }
+      } catch (IOException e) {
+        return "hooks cannot be listed: " + printable(e.getMessage());
+      }
+    }
+    if (Files.exists(mirrorDir.resolve("info/grafts"), LinkOption.NOFOLLOW_LINKS)) {
+      return "info/grafts";
+    }
+    // for-each-ref reads loose refs and packed-refs alike.
+    CommandRunner.Result replaced =
+        git(mirrorDir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/");
+    if (!replaced.ok()) {
+      return "refs cannot be listed: " + printable(replaced.output());
+    }
+    if (!replaced.output().isBlank()) {
+      return printable(replaced.output().strip());
+    }
+    return null;
+  }
+
+  private static boolean mirrorConfigKey(String key) {
+    if (MIRROR_CONFIG_KEYS.contains(key)) {
+      return true;
+    }
+    String prefix = "submodule.";
+    if (!key.startsWith(prefix)) {
+      return false;
+    }
+    int dot = key.lastIndexOf('.');
+    String variable = key.substring(dot + 1);
+    // A name is required: `submodule.url` has none, and names no submodule.
+    return dot > prefix.length() && (variable.equals("url") || variable.equals("active"));
+  }
+
+  /**
+   * Whether two urls name the same repository: equal but for trailing slashes and one {@code .git}
+   * suffix, which every git host answers alike. A submodule's mirror is named by its url's last
+   * segment with {@code .git} stripped, so two superprojects that spell the sibling differently
+   * share it — and must not throw it away for each other on every run.
+   */
+  static boolean sameRepository(String a, String b) {
+    return a != null && b != null && repositoryKey(a).equals(repositoryKey(b));
+  }
+
+  private static String repositoryKey(String url) {
+    String key = stripTrailingSlashes(url.strip());
+    return key.endsWith(".git") ? key.substring(0, key.length() - ".git".length()) : key;
+  }
+
+  /**
+   * Under the mirror's lock: a warning naming the mirror and what was found, then the mirror
+   * deleted — all but its {@code worktrees/}, moved aside for {@link #cloneMirror} to put back,
+   * because every live run on the target hangs off it (qits-1541) and the planted thing is in the
+   * shared parts, not in a run's entry.
+   */
+  private void discard(Path mirrorDir, String tampered) throws IOException {
+    LOG.warnf(
+        "ci-daemon: the mirror %s holds %s, which git did not write; discarding it and cloning it"
+            + " again (qits-3505)",
+        mirrorDir, tampered);
+    Path kept = keptWorktrees(mirrorDir);
+    deleteRecursively(kept);
+    Path worktrees = mirrorDir.resolve("worktrees");
+    if (Files.isDirectory(worktrees, LinkOption.NOFOLLOW_LINKS)) {
+      Files.move(worktrees, kept);
+    }
+    deleteRecursively(mirrorDir);
+  }
+
+  /**
+   * Where {@link #discard} keeps a mirror's {@code worktrees/} across the re-clone: beside it, as
+   * {@code <name>.worktrees} — never a name a mirror ({@code .git}) or a lock ({@code .lock}) can
+   * take.
+   */
+  private static Path keptWorktrees(Path mirrorDir) {
+    String name = mirrorDir.getFileName().toString();
+    return mirrorDir.resolveSibling(
+        name.substring(0, name.length() - ".git".length()) + ".worktrees");
+  }
+
+  /** Untrusted text bound for a log line: printable ASCII only, 200 characters at most. */
+  private static String printable(String text) {
+    if (text == null) {
+      return "";
+    }
+    String cut = text.replaceAll("[^\\x20-\\x7e]", "?");
+    return cut.length() <= 200 ? cut : cut.substring(0, 200) + "…";
+  }
+
+  /**
+   * qits-3505: {@code submodule init} copies a {@code submodule.<name>.update} from the checkout's
+   * {@code .gitmodules} into the mirror's shared config, where {@link #tampering} would then find
+   * it on the next run and throw the mirror away every time. The daemon only ever wants the
+   * default checkout, so the copy is unset right after init, under the lock. A name that cannot sit
+   * in a config key is left alone; init refuses a {@code !command} there in any case.
+   */
+  private void unsetUpdateModes(Path target) {
+    CommandRunner.Result modes =
+        git(target, "config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.update$");
+    if (!modes.ok() || modes.output() == null) {
+      return;
+    }
+    for (String line : modes.output().split("\n")) {
+      int space = line.indexOf(' ');
+      String key = space > 0 ? line.substring(0, space) : line.strip();
+      if (!key.startsWith("submodule.") || !key.endsWith(".update")) {
+        continue;
+      }
+      String name = key.substring("submodule.".length(), key.length() - ".update".length());
+      if (configKeyName(name)) {
+        git(target, "config", "--unset-all", "submodule." + name + ".update");
+      }
+    }
+  }
+
+  /**
+   * A submodule's own mirror for {@code --reference}: used when present and {@link #trusted},
+   * cloned under its own lock when missing or discarded. Null — no reference, a full fetch from the
+   * remote — when its name cannot be a path segment or its clone failed; a missing reference makes
+   * the update slower, never wrong. The lock is taken even for a mirror that is there, because the
+   * check that it may be used is a read of what another run's {@link #discard} may be deleting.
    */
   private Path referenceMirror(Path projectDir, Submodule submodule, SetupProgress progress) {
     String name = repositoryName(submodule.url());
@@ -979,16 +1263,13 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
       return null;
     }
     Path subMirror = projectDir.resolve(name + ".git");
-    if (Files.isRegularFile(subMirror.resolve("HEAD"))) {
-      return subMirror;
-    }
     // Watched from before the lock, as the parent's is: another run cloning it is progress too.
     progress.watch(subMirror);
     try (GitLock lock = GitLock.acquire(projectDir.resolve(name + ".lock"))) {
-      if (Files.isRegularFile(subMirror.resolve("HEAD"))) {
-        return subMirror; // another run made it while this one waited
+      if (trusted(subMirror, submodule.url())) {
+        return subMirror;
       }
-      CommandRunner.Result cloned = syncMirror(subMirror, submodule.url(), null);
+      CommandRunner.Result cloned = cloneMirror(subMirror, submodule.url(), Map.of(), null);
       if (cloned.ok()) {
         return subMirror;
       }
@@ -1083,13 +1364,23 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
     return git(Map.of(), dir, args);
   }
 
+  /**
+   * Every git this class runs that is not {@link #networkGit}: {@link #ISOLATION} before the
+   * subcommand and {@link #ISOLATION_ENV} laid over {@code env} (qits-3505). Always the runner's
+   * env-taking overload, so the isolation is applied even when the caller had no env of its own.
+   */
   private CommandRunner.Result git(Map<String, String> env, Path dir, String... args) {
-    String[] argv = new String[args.length + 3];
-    argv[0] = "git";
-    argv[1] = "-C";
-    argv[2] = dir.toString();
-    System.arraycopy(args, 0, argv, 3, args.length);
-    return env.isEmpty() ? runner.run(null, argv) : runner.run(null, env, argv);
+    List<String> argv = new ArrayList<>(List.of("git", "-C", dir.toString()));
+    argv.addAll(ISOLATION);
+    argv.addAll(List.of(args));
+    return runner.run(null, isolated(env), argv.toArray(String[]::new));
+  }
+
+  /** {@code env} with {@link #ISOLATION_ENV} over it: a caller cannot switch the isolation off. */
+  private static Map<String, String> isolated(Map<String, String> env) {
+    Map<String, String> merged = new HashMap<>(env == null ? Map.of() : env);
+    merged.putAll(ISOLATION_ENV);
+    return Map.copyOf(merged);
   }
 
   /**
@@ -1098,7 +1389,7 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
    * ({@link #LOW_SPEED_LIMIT_BYTES}) so a stall ends in minutes rather than at that bound. The
    * {@code -c} options go before the subcommand, where git reads them as configuration; after it
    * they would be the subcommand's own arguments. {@code dir} null runs without {@code -C} — the
-   * clone, which names its target itself.
+   * clone, which names its target itself. Isolated as {@link #git} is (qits-3505).
    */
   private CommandRunner.Result networkGit(Map<String, String> env, Path dir, String... args) {
     List<String> argv = new ArrayList<>();
@@ -1107,12 +1398,14 @@ public final class MirrorWorktree implements DaemonMain.Worktree {
       argv.add("-C");
       argv.add(dir.toString());
     }
+    argv.addAll(ISOLATION);
     argv.add("-c");
     argv.add("http.lowSpeedLimit=" + LOW_SPEED_LIMIT_BYTES);
     argv.add("-c");
     argv.add("http.lowSpeedTime=" + LOW_SPEED_TIME_SECONDS);
     argv.addAll(List.of(args));
-    return runner.run(mirrorSyncTimeoutSeconds, null, env, argv.toArray(String[]::new));
+    return runner.run(
+        mirrorSyncTimeoutSeconds, null, isolated(env), argv.toArray(String[]::new));
   }
 
   /** Whether git's output says the low-speed bound ended the transfer. */

@@ -45,20 +45,7 @@ class MirrorWorktreeTest {
   private final List<Map<String, String>> envs = Collections.synchronizedList(new ArrayList<>());
 
   private CommandRunner envRecordingRunner() {
-    CommandRunner forking = CommandRunner.forking(60);
-    return new CommandRunner() {
-      @Override
-      public Result run(java.io.File dir, String... argv) {
-        return run(dir, Map.of(), argv);
-      }
-
-      @Override
-      public Result run(java.io.File dir, Map<String, String> env, String... argv) {
-        commands.add(List.of(argv));
-        envs.add(env);
-        return forking.run(dir, env, argv);
-      }
-    };
+    return runner();
   }
 
   @Test
@@ -669,9 +656,11 @@ class MirrorWorktreeTest {
       Path mirror = tmp.resolve("cache/p1/repo.git");
       Path subMirror = tmp.resolve("cache/p1/sub.git");
       List<String> cloneHead = new ArrayList<>(List.of("git"));
+      cloneHead.addAll(MirrorWorktree.ISOLATION);
       cloneHead.addAll(LOW_SPEED);
       cloneHead.addAll(List.of("clone", "--mirror", "--"));
       List<String> fetch = new ArrayList<>(List.of("git", "-C", mirror.toString()));
+      fetch.addAll(MirrorWorktree.ISOLATION);
       fetch.addAll(LOW_SPEED);
       fetch.addAll(List.of("fetch", "--prune", "origin"));
       // The run's mirror cloned, the submodule's mirror cloned, then the second run's fetch: the
@@ -708,8 +697,9 @@ class MirrorWorktreeTest {
       assertEquals(99L, timed.getFirst().get(0));
       @SuppressWarnings("unchecked")
       List<String> argv = (List<String>) timed.getFirst().get(1);
-      assertEquals(LOW_SPEED, argv.subList(3, 7));
-      assertEquals("fetch", argv.get(7));
+      assertEquals(MirrorWorktree.ISOLATION, argv.subList(3, 7));
+      assertEquals(LOW_SPEED, argv.subList(7, 11));
+      assertEquals("fetch", argv.get(11));
     }
   }
 
@@ -821,6 +811,272 @@ class MirrorWorktreeTest {
     assertTrue(heard.contains(wanted), () -> "never heard " + wanted + "; heard " + heard);
   }
 
+  // --- qits-3505: a mirror a previous lease wrote into ---------------------------------------------
+
+  /** Something a previous lease's script plants in the shared mirror; {@code marker} proves it ran. */
+  @FunctionalInterface
+  private interface Plant {
+    void into(Path mirror, Path marker) throws Exception;
+  }
+
+  @Test
+  void aPostCheckoutHookPlantedInTheMirrorNeverRunsAndTheMirrorIsClonedAgain() throws Exception {
+    assertATamperedMirrorIsClonedAgainAndNothingPlantedRuns(
+        remote("repo", "first\n"), (mirror, marker) -> hook(mirror, "post-checkout", marker));
+  }
+
+  @Test
+  void aReferenceTransactionHookPlantedInTheMirrorNeverRunsAndTheMirrorIsClonedAgain()
+      throws Exception {
+    assertATamperedMirrorIsClonedAgainAndNothingPlantedRuns(
+        remote("repo", "first\n"),
+        (mirror, marker) -> hook(mirror, "reference-transaction", marker));
+  }
+
+  @Test
+  void anFsmonitorCommandPlantedInTheMirrorNeverRunsAndTheMirrorIsClonedAgain() throws Exception {
+    assertATamperedMirrorIsClonedAgainAndNothingPlantedRuns(
+        remote("repo", "first\n"),
+        (mirror, marker) ->
+            Git.run(mirror, "config", "core.fsmonitor", "touch '" + marker + "'; false"));
+  }
+
+  @Test
+  void aSubmoduleUpdateCommandPlantedInTheMirrorNeverRunsAndTheMirrorIsClonedAgain()
+      throws Exception {
+    Path sub = remote("sub", "sub content\n");
+    assertATamperedMirrorIsClonedAgainAndNothingPlantedRuns(
+        remoteWithSubmodule("repo", sub, "libs/sub"),
+        (mirror, marker) ->
+            Git.run(mirror, "config", "submodule.libs/sub.update", "!touch '" + marker + "'"));
+    assertEquals("sub content\n", Files.readString(tmp.resolve("work/r2/libs/sub/file.txt")));
+  }
+
+  /**
+   * The include is not followed by the check — it is a key like any other — and what it would have
+   * pulled in is an upload-pack command, which the local fetch of the mirror runs through a shell.
+   */
+  @Test
+  void anIncludedConfigPlantedInTheMirrorIsNeverFollowedAndTheMirrorIsClonedAgain()
+      throws Exception {
+    assertATamperedMirrorIsClonedAgainAndNothingPlantedRuns(
+        remote("repo", "first\n"),
+        (mirror, marker) -> {
+          Path included = tmp.resolve("planted.inc");
+          Files.writeString(
+              included,
+              "[remote \"origin\"]\n\tuploadpack = touch '" + marker + "'; git-upload-pack\n");
+          Git.run(mirror, "config", "include.path", included.toString());
+        });
+  }
+
+  /**
+   * Here the fetch's {@code --prune} would take the ref away as well; what this pins is that the
+   * check sees it first and the mirror is cloned again. The Continue below is where the replacement
+   * would otherwise be checked out.
+   */
+  @Test
+  void aReplaceRefPlantedInTheMirrorNeverChangesTheTreeTheWorktreeChecksOut() throws Exception {
+    Path remote = remote("repo", "first\n");
+    String sha = Git.sha(remote, "HEAD");
+    assertTrue(worktree(remote, "r1", sha).prepare().ready());
+    Path mirror = tmp.resolve("cache/p1/repo.git");
+    replace(mirror, remote, sha);
+
+    MirrorWorktree.Preparation second = worktree(remote, "r2", sha).prepare();
+
+    assertTrue(second.ready(), second::toString);
+    Path dir = tmp.resolve("work/r2");
+    assertEquals(sha, Git.sha(dir, "HEAD"));
+    assertEquals("first\n", Files.readString(dir.resolve("file.txt")));
+    assertFalse(Files.exists(dir.resolve("planted.txt")), "the replacement's tree was checked out");
+    assertEquals(2, count("clone", "--mirror"), "the tampered mirror was not cloned again");
+    assertEquals("", Git.run(mirror, "for-each-ref", "refs/replace/"));
+  }
+
+  /**
+   * The Continue's shortcut — the sha is already in the mirror, so no fetch — is the one place a
+   * tampered mirror would otherwise be used as it stands: the first run's own steps had it.
+   */
+  @Test
+  void aContinueOnATamperedMirrorClonesItAgainRatherThanTrustingTheShaAlreadyInIt()
+      throws Exception {
+    Path remote = remote("repo", "first\n");
+    MirrorWorktree worktree = worktree(remote, "r1", Git.sha(remote, "HEAD"));
+    assertTrue(worktree.prepare().ready());
+    Path dir = tmp.resolve("work/r1");
+    Files.writeString(dir.resolve("untracked.txt"), "kept\n");
+    String released = Git.push(tmp, remote, "released\n");
+    Path mirror = tmp.resolve("cache/p1/repo.git");
+    Git.run(mirror, "fetch", "-q", "origin"); // the sha is there: the fetch would be skipped
+    replace(mirror, remote, released);
+    Path marker = tmp.resolve("marker");
+    hook(mirror, "post-checkout", marker);
+    hook(mirror, "reference-transaction", marker);
+    Git.run(mirror, "config", "core.fsmonitor", "touch '" + marker + "'; false");
+    long clonesBefore = count("clone", "--mirror");
+
+    MirrorWorktree.Continuation moved =
+        worktree.continueAt("no-such-tag", released, Map.of("QITS_TOKEN", "next-t0ken"));
+
+    assertTrue(moved.done(), moved::toString);
+    assertFalse(Files.exists(marker), "something planted in the mirror ran");
+    assertEquals(clonesBefore + 1, count("clone", "--mirror"), "the tampered mirror was trusted");
+    assertEquals(released, Git.sha(dir, "HEAD"));
+    assertEquals("released\n", Files.readString(dir.resolve("file.txt")));
+    assertFalse(Files.exists(dir.resolve("planted.txt")), "the replacement's tree was checked out");
+    assertEquals("kept\n", Files.readString(dir.resolve("untracked.txt")));
+    assertOnlySampleHooks(mirror);
+    assertEquals("", Git.run(mirror, "for-each-ref", "refs/replace/"));
+  }
+
+  /**
+   * A prepare's {@code fetch --prune} takes a replace ref the git host does not have away before
+   * the worktree is made; a Continue that finds its sha in the mirror fetches nothing, so the
+   * replacement would be what it checks out.
+   */
+  @Test
+  void aContinueOnAMirrorWithAPlantedReplaceRefChecksOutTheShasOwnTree() throws Exception {
+    Path remote = remote("repo", "first\n");
+    MirrorWorktree worktree = worktree(remote, "r1", Git.sha(remote, "HEAD"));
+    assertTrue(worktree.prepare().ready());
+    String released = Git.push(tmp, remote, "released\n");
+    Path mirror = tmp.resolve("cache/p1/repo.git");
+    Git.run(mirror, "fetch", "-q", "origin");
+    replace(mirror, remote, released);
+
+    assertTrue(worktree.continueAt("no-such-tag", released, Map.of()).done());
+
+    Path dir = tmp.resolve("work/r1");
+    assertEquals(released, Git.sha(dir, "HEAD"));
+    assertEquals("released\n", Files.readString(dir.resolve("file.txt")));
+    assertFalse(Files.exists(dir.resolve("planted.txt")), "the replacement's tree was checked out");
+    assertEquals("", Git.run(mirror, "for-each-ref", "refs/replace/"));
+  }
+
+  @Test
+  void aTamperedSubmoduleMirrorIsClonedAgainUnderItsOwnLock() throws Exception {
+    Path sub = remote("sub", "sub content\n");
+    Path remote = remoteWithSubmodule("repo", sub, "libs/sub");
+    String sha = Git.sha(remote, "HEAD");
+    assertTrue(worktree(remote, "r1", sha).prepare().ready());
+    Path subMirror = tmp.resolve("cache/p1/sub.git");
+    Path marker = tmp.resolve("marker");
+    hook(subMirror, "post-checkout", marker);
+    Git.run(subMirror, "config", "credential.helper", "!touch '" + marker + "'; true");
+
+    MirrorWorktree.Preparation second = worktree(remote, "r2", sha).prepare();
+
+    assertTrue(second.ready(), second::toString);
+    assertFalse(Files.exists(marker), "something planted in the submodule's mirror ran");
+    // The superproject's mirror once, the submodule's twice: made, then made again.
+    assertEquals(3, count("clone", "--mirror"));
+    assertOnlySampleHooks(subMirror);
+    assertEquals(2, count("--reference", subMirror.toString()));
+    assertEquals("sub content\n", Files.readString(tmp.resolve("work/r2/libs/sub/file.txt")));
+  }
+
+  @Test
+  void anUntamperedMirrorIsFetchedRatherThanClonedAgain() throws Exception {
+    Path sub = remote("sub", "sub content\n");
+    Path remote = remoteWithSubmodule("repo", sub, "libs/sub");
+    String sha = Git.sha(remote, "HEAD");
+    assertTrue(worktree(remote, "r1", sha).prepare().ready());
+    Path mirror = tmp.resolve("cache/p1/repo.git");
+    Path subMirror = tmp.resolve("cache/p1/sub.git");
+    // Nothing git reads, and nothing a clone would write: a re-clone would lose them.
+    Files.writeString(mirror.resolve("description"), "sentinel\n");
+    Files.writeString(subMirror.resolve("description"), "sentinel\n");
+
+    assertTrue(worktree(remote, "r2", sha).prepare().ready());
+
+    assertEquals("sentinel\n", Files.readString(mirror.resolve("description")));
+    assertEquals("sentinel\n", Files.readString(subMirror.resolve("description")));
+    assertEquals(2, count("clone", "--mirror"), "one clone each, ever");
+    assertEquals(1, count("fetch", "--prune", "origin"));
+  }
+
+  @Test
+  void everyGitTheDaemonRunsSwitchesOffHooksAndFsmonitorAndIgnoresReplaceRefs() throws Exception {
+    Path sub = remote("sub", "sub content\n");
+    Path remote = remoteWithSubmodule("repo", sub, "libs/sub");
+    MirrorWorktree worktree = worktree(remote, "r1", Git.sha(remote, "HEAD"));
+    assertTrue(worktree.prepare().ready());
+    assertTrue(worktree(remote, "r2", Git.sha(remote, "HEAD")).prepare().ready());
+    String released = Git.push(tmp, remote, "released\n");
+    assertTrue(worktree.continueAt("v2", released, Map.of("QITS_TOKEN", "t")).done());
+    worktree.remove();
+
+    synchronized (commands) {
+      int gits = 0;
+      for (int i = 0; i < commands.size(); i++) {
+        List<String> argv = commands.get(i);
+        if (!argv.getFirst().equals("git") || argv.equals(List.of("git", "--version"))) {
+          continue;
+        }
+        gits++;
+        int at = argv.get(1).equals("-C") ? 3 : 1;
+        assertEquals(MirrorWorktree.ISOLATION, argv.subList(at, at + 4), argv::toString);
+        assertEquals("1", envs.get(i).get("GIT_NO_REPLACE_OBJECTS"), argv::toString);
+      }
+      assertTrue(gits > 20, () -> "only " + commands);
+    }
+    assertTrue(count("checkout", "--force", "--detach", released) == 1);
+  }
+
+  private void assertATamperedMirrorIsClonedAgainAndNothingPlantedRuns(Path remote, Plant plant)
+      throws Exception {
+    String sha = Git.sha(remote, "HEAD");
+    assertTrue(worktree(remote, "r1", sha).prepare().ready());
+    Path mirror = tmp.resolve("cache/p1/repo.git");
+    Path marker = tmp.resolve("marker");
+    plant.into(mirror, marker);
+    long clonesBefore = count("clone", "--mirror");
+
+    MirrorWorktree.Preparation second = worktree(remote, "r2", sha).prepare();
+
+    assertTrue(second.ready(), second::toString);
+    assertFalse(Files.exists(marker), "something planted in the mirror ran");
+    assertEquals(clonesBefore + 1, count("clone", "--mirror"), "the tampered mirror was kept");
+    assertOnlySampleHooks(mirror);
+    assertEquals(sha, Git.sha(tmp.resolve("work/r2"), "HEAD"));
+    // The earlier run's worktree hangs off the mirror too, and survived its re-clone.
+    assertTrue(Files.isDirectory(mirror.resolve("worktrees/r1")), "r1's entry was lost");
+    assertEquals(sha, Git.sha(tmp.resolve("work/r1"), "HEAD"));
+    String list = Git.run(mirror, "worktree", "list");
+    assertTrue(list.contains(tmp.resolve("work/r1").toString()), list);
+  }
+
+  private static void hook(Path mirror, String name, Path marker) throws Exception {
+    Path hook = mirror.resolve("hooks").resolve(name);
+    Files.createDirectories(hook.getParent());
+    Files.writeString(hook, "#!/bin/sh\ntouch '" + marker + "'\n");
+    assertTrue(hook.toFile().setExecutable(true));
+  }
+
+  /**
+   * Plants {@code refs/replace/<sha>} in the mirror, naming a commit whose tree changes file.txt
+   * and adds planted.txt.
+   */
+  private void replace(Path mirror, Path remote, String sha) throws Exception {
+    Path clone = tmp.resolve("replacer-" + System.nanoTime());
+    Git.run(tmp, "clone", "-q", remote.toString(), clone.toString());
+    Git.run(clone, "checkout", "-q", "--detach", sha);
+    Files.writeString(clone.resolve("file.txt"), "replaced\n");
+    Files.writeString(clone.resolve("planted.txt"), "planted\n");
+    Git.run(clone, "add", "file.txt", "planted.txt");
+    Git.run(clone, "commit", "-q", "-m", "replacement");
+    String replacement = Git.sha(clone, "HEAD");
+    Git.run(clone, "push", "-q", mirror.toString(), replacement + ":refs/replace/" + sha);
+  }
+
+  private static void assertOnlySampleHooks(Path mirror) throws Exception {
+    try (java.util.stream.Stream<Path> hooks = Files.list(mirror.resolve("hooks"))) {
+      List<String> names = hooks.map(h -> h.getFileName().toString()).toList();
+      assertTrue(names.stream().allMatch(n -> n.endsWith(".sample")), names::toString);
+    }
+  }
+
   // --- harness ------------------------------------------------------------------------------------
 
   private MirrorWorktree worktree(
@@ -900,20 +1156,37 @@ class MirrorWorktreeTest {
     return name.endsWith(".git") ? name.substring(0, name.length() - 4) : name;
   }
 
-  /** The production runner, recording, with local-path submodule clones allowed. */
+  /**
+   * The production runner, recording every argv with the env laid over it, with local-path
+   * submodule clones allowed. The env reaches git — {@code GIT_NO_REPLACE_OBJECTS} is what the
+   * replace-ref tests are about.
+   */
   private CommandRunner runner() {
     CommandRunner forking = CommandRunner.forking(60);
-    return (dir, argv) -> {
-      commands.add(List.of(argv));
-      if (argv.length > 0 && argv[0].equals("git") && !(argv.length == 2 && argv[1].equals("--version"))) {
-        String[] allowed = new String[argv.length + 2];
-        allowed[0] = "git";
-        allowed[1] = "-c";
-        allowed[2] = "protocol.file.allow=always";
-        System.arraycopy(argv, 1, allowed, 3, argv.length - 1);
-        return forking.run(dir, allowed);
+    return new CommandRunner() {
+      @Override
+      public Result run(java.io.File dir, String... argv) {
+        return run(dir, Map.of(), argv);
       }
-      return forking.run(dir, argv);
+
+      @Override
+      public Result run(java.io.File dir, Map<String, String> env, String... argv) {
+        synchronized (commands) {
+          commands.add(List.of(argv));
+          envs.add(env);
+        }
+        if (argv.length > 0
+            && argv[0].equals("git")
+            && !(argv.length == 2 && argv[1].equals("--version"))) {
+          String[] allowed = new String[argv.length + 2];
+          allowed[0] = "git";
+          allowed[1] = "-c";
+          allowed[2] = "protocol.file.allow=always";
+          System.arraycopy(argv, 1, allowed, 3, argv.length - 1);
+          return forking.run(dir, env, allowed);
+        }
+        return forking.run(dir, env, argv);
+      }
     };
   }
 
@@ -1044,7 +1317,8 @@ class MirrorWorktreeTest {
       Path clone = tmp.resolve("pusher-" + System.nanoTime());
       run(tmp, "clone", "-q", remote.toString(), clone.toString());
       Files.writeString(clone.resolve("file.txt"), content);
-      run(clone, "commit", "-q", "-am", content.strip());
+      run(clone, "add", "file.txt");
+      run(clone, "commit", "-q", "-m", content.strip());
       run(clone, "push", "-q", "origin", "HEAD:main");
       return sha(clone, "HEAD");
     }

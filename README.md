@@ -221,6 +221,22 @@ dropped connection) is retried after 2s and 5s (qits-1253). A sha the fresh mirr
 `SHA_GONE`; anything else that fails is `CLONE_FAILED`. A stall (curl's low-speed abort, above) is
 never retried.
 
+**The daemon's git trusts nothing in a mirror (qits-3505).** A step's script shares `/cache/git`
+read-write with the daemon and runs as the same user, so a previous lease can plant a hook, a
+`core.fsmonitor`, a `submodule.<name>.update=!cmd`, an `include.path`, a `credential.helper` or a
+`refs/replace/<sha>` in a mirror, all of which would run (or swap the checked-out tree) inside the
+next lease's daemon git, with its `QITS_TOKEN` in the environment. Every git `MirrorWorktree` runs
+therefore carries `-c core.hooksPath=/dev/null -c core.fsmonitor=false` and
+`GIT_NO_REPLACE_OBJECTS=1`, and under the lock, before any fetch (on a `Continue` too, before the
+"sha already there" shortcut), an existing mirror — and each submodule mirror, under its own lock —
+is trusted only if its config, read with `git config --file`, holds nothing but
+`core.{repositoryformatversion,filemode,bare,logallrefupdates}`,
+`remote.origin.{url,fetch,mirror}` and `submodule.<name>.{url,active}`, `remote.origin.url` is the
+run's (up to a trailing `/` or `.git`), `hooks/` holds only `*.sample`, and there is no
+`refs/replace/*` and no `info/grafts`. Anything else is logged, the mirror deleted (its
+`worktrees/` carried over, since live runs hang off it) and cloned again. `submodule init` copies a
+`.gitmodules` `update` mode into the mirror's config; the daemon unsets that copy at once.
+
 **Why the worktree is locked (qits-1541).** Every ci-slot container on a target has its own `/work`
 and shares `/cache/git`, so from inside one container every other run's worktree directory is
 missing, and a missing directory is exactly what `git worktree prune` deletes an entry for. A bare

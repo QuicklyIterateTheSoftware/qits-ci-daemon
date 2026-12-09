@@ -9,6 +9,7 @@ import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
 import io.vertx.core.http.WebSocket;
 import io.vertx.core.http.WebSocketClient;
+import io.vertx.core.http.WebSocketClientOptions;
 import io.vertx.core.http.WebSocketConnectOptions;
 import io.vertx.core.json.JsonObject;
 import java.net.URI;
@@ -65,6 +66,11 @@ import org.jboss.logging.Logger;
  * roots have to be the binary's own. In the native image they are the build JDK's {@code cacerts},
  * which GraalVM embeds in the image heap at build time; {@code quarkus.ssl.native} in {@code
  * application.properties} is what keeps Quarkus from substituting a disabled {@code SSLContext}.
+ *
+ * <p><b>A receive error closes the socket</b> (qits-3566, after the runner's qits-3371). Vert.x
+ * drops a message larger than its limit, keeps the connection open and tells only the exception
+ * handler: such a socket looks healthy and hears nothing. So the socket logs the error at WARN, with
+ * the limit, and closes; the close handler re-dials as after any other lost connection.
  */
 public final class ControlSocket {
 
@@ -75,6 +81,25 @@ public final class ControlSocket {
 
   /** The close status a host refuses a dial with: 1008, "policy violation". */
   static final short POLICY_VIOLATION = 1008;
+
+  /**
+   * The largest text message the daemon takes, 16 MiB, the same as the runner toolkit's (qits-3371).
+   * Vert.x's default is 256 KiB, and a message from qits-ci over it was dropped without a word
+   * (qits-3566). 16 MiB is far above any frame qits-ci sends, and still small next to the heap.
+   *
+   * <p>The frame size stays at Vert.x's 64 KiB default on purpose: this client splits what it sends
+   * by that setting, and a larger value would send frames a host with the default refuses.
+   */
+  static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+
+  /** At most one receive-error WARN in this time, so a storm of errors cannot flood the log. */
+  static final long RECEIVE_ERROR_LOG_MILLIS = 60_000;
+
+  /** RFC 6455: the message was too big to process. */
+  private static final short CLOSE_TOO_BIG = 1009;
+
+  /** RFC 6455: an error stopped the endpoint from handling the message. */
+  private static final short CLOSE_UNEXPECTED = 1011;
 
   /**
    * How much longer the owner still needs a dropped socket back, past the reconnect budget
@@ -171,6 +196,11 @@ public final class ControlSocket {
   /** The current outage outlasted the budget and goes on for the {@link Hold}; logged once. */
   private volatile boolean holding;
 
+  /** When the last receive-error WARN was written (0 for never), and how many came since. */
+  private long receiveErrorLoggedMillis;
+
+  private int receiveErrorsUnlogged;
+
   public ControlSocket(
       Vertx vertx,
       String url,
@@ -210,7 +240,7 @@ public final class ControlSocket {
    * one {@link Listener#onClosed}.
    */
   public void start() {
-    client = vertx.createWebSocketClient();
+    client = vertx.createWebSocketClient(clientOptions());
     deadlineNanos = System.nanoTime() + settings.dialBudgetMillis() * 1_000_000L;
     if (settings.heartbeatMillis() > 0) {
       // Armed from the dial rather than from the connect, so the cadence does not depend on how
@@ -311,7 +341,7 @@ public final class ControlSocket {
     socketContext = vertx.getOrCreateContext();
     ws.textMessageHandler(this::onFrame);
     ws.closeHandler(v -> onLost(ws));
-    ws.exceptionHandler(t -> LOG.debugf("ci-daemon control socket error: %s", t.getMessage()));
+    ws.exceptionHandler(t -> onReceiveError(ws, t));
     socket = ws;
     if (connectedOnce) {
       LOG.infof("ci-daemon control socket re-established (attempt %d)", attempts);
@@ -320,6 +350,36 @@ public final class ControlSocket {
       connectedOnce = true;
       listener.onConnected();
     }
+  }
+
+  /**
+   * An error on an open socket: most often a message over {@link #MAX_MESSAGE_BYTES}, which Vert.x
+   * has already dropped. Close the socket, so the close handler re-dials; never leave it open and
+   * deaf (qits-3566).
+   */
+  private void onReceiveError(WebSocket ws, Throwable t) {
+    String error = String.valueOf(t.getMessage());
+    long now = System.currentTimeMillis();
+    boolean due =
+        receiveErrorLoggedMillis == 0 || now - receiveErrorLoggedMillis >= RECEIVE_ERROR_LOG_MILLIS;
+    if (due) {
+      LOG.warnf(
+          "ci-daemon control socket failed to receive (%s: %s; the message limit is %d bytes);"
+              + " closing it to reconnect (%d more such errors since the last of these lines)",
+          t.getClass().getSimpleName(), error, MAX_MESSAGE_BYTES, receiveErrorsUnlogged);
+      receiveErrorLoggedMillis = now;
+      receiveErrorsUnlogged = 0;
+    } else {
+      receiveErrorsUnlogged++;
+    }
+    if (!ws.isClosed()) {
+      boolean tooBig = error.contains("max message size");
+      ws.close(tooBig ? CLOSE_TOO_BIG : CLOSE_UNEXPECTED, tooBig ? "message too big" : "error");
+    }
+  }
+
+  static WebSocketClientOptions clientOptions() {
+    return new WebSocketClientOptions().setMaxMessageSize(MAX_MESSAGE_BYTES);
   }
 
   /**

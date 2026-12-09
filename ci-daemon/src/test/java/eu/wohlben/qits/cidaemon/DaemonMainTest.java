@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.logging.Handler;
@@ -430,6 +431,8 @@ class DaemonMainTest {
     List<StepFinished> finished = host.all(StepFinished.class);
     assertEquals(List.of("p1", "p2"), finished.stream().map(StepFinished::correlationId).toList());
     assertEquals(List.of(0, 0), finished.stream().map(StepFinished::stepIndex).toList());
+    // The second run's RunStep{0} ran rather than being answered with the first run's result.
+    assertEquals(2, stepsCreated.get());
     // The worktree was moved, once, to the Continue's tag and sha, with the new run's identity
     // over git — its token included, which is what the credential helper answers with.
     assertEquals(1, worktree.continuations.size());
@@ -1207,30 +1210,165 @@ class DaemonMainTest {
 
   @Test
   void aRunStepRepeatedAfterAnOutageIsNotRunTwiceButTheNextIndexIs() throws Exception {
+    // The repeat arrives while step 0 is provably still running: the step waits on a gate that
+    // opens only once the daemon has logged ignoring the repeat. A repeat of a step that already
+    // finished is answered with its result instead (a second StepFinished 0), which is another
+    // test.
+    Path gate = workDir.resolve("gate");
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
+    AtomicBoolean repeated = new AtomicBoolean();
     Host host =
         host(
             (h, message) -> {
               if (message instanceof Hello) {
                 h.send(new Ack(CiDaemonProtocol.CAPABILITY_VERSION));
               } else if (message instanceof Initialized) {
-                h.send(new RunStep("c1", 0, "echo first", 30, Map.of()));
+                h.send(new RunStep("c1", 0, "echo first; " + awaiting(gate), 30, Map.of()));
+              } else if (message instanceof StepChunk chunk
+                  && chunk.text().contains("first")
+                  && repeated.compareAndSet(false, true)) {
                 h.send(new RunStep("c1", 0, "echo first again", 30, Map.of()));
                 h.send(new RunStep("c2", 1, "echo second", 30, Map.of()));
+                openOnceLogged(logged, "ci-daemon ignored a repeated RunStep 0", gate);
               } else if (message instanceof StepFinished finished && finished.stepIndex() == 1) {
                 h.send(new Close());
               }
             });
     host.closeAfterStep = false;
 
-    int code = runDaemon(host.url("/ci/daemon"), ready(), 30).get(30, TimeUnit.SECONDS);
+    int code =
+        withTelemetryHandler(
+            Telemetry.off(),
+            logged,
+            () -> runDaemon(host.url("/ci/daemon"), ready(), 30).get(30, TimeUnit.SECONDS));
     host.awaitDrained();
 
     assertEquals(ExitCode.OK, code);
     assertEquals(
         List.of(0, 1), host.all(StepFinished.class).stream().map(StepFinished::stepIndex).toList());
+    assertEquals(2, stepsCreated.get());
     StringBuilder out = new StringBuilder();
     host.all(StepChunk.class).forEach(chunk -> out.append(chunk.text()));
     assertEquals("first\nsecond\n", out.toString());
+  }
+
+  @Test
+  void aRunStepRepeatedWhileItsStepRunsIsIgnoredAndTheStepReportsOnceWhenItEnds() throws Exception {
+    Path gate = workDir.resolve("gate");
+    List<String> logged = Collections.synchronizedList(new ArrayList<>());
+    AtomicBoolean repeated = new AtomicBoolean();
+    Host host =
+        host(
+            (h, message) -> {
+              switch (message) {
+                case Hello hello -> h.send(new Ack(CiDaemonProtocol.CAPABILITY_VERSION));
+                case Initialized i ->
+                    h.send(
+                        new RunStep(
+                            "c1",
+                            0,
+                            "echo started; " + awaiting(gate) + "; echo done",
+                            30,
+                            Map.of()));
+                case StepChunk chunk
+                    when chunk.text().contains("started")
+                        && repeated.compareAndSet(false, true) -> {
+                  h.send(new RunStep("c1", 0, "echo again", 30, Map.of()));
+                  openOnceLogged(logged, "ci-daemon ignored a repeated RunStep 0", gate);
+                }
+                default -> {}
+              }
+            });
+
+    int code =
+        withTelemetryHandler(
+            Telemetry.off(),
+            logged,
+            () -> runDaemon(host.url("/ci/daemon"), ready(), 30).get(30, TimeUnit.SECONDS));
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    assertEquals(1, stepsCreated.get());
+    assertEquals(
+        List.of(0), host.all(StepFinished.class).stream().map(StepFinished::stepIndex).toList());
+    StringBuilder out = new StringBuilder();
+    host.all(StepChunk.class).forEach(chunk -> out.append(chunk.text()));
+    assertEquals("started\ndone\n", out.toString());
+  }
+
+  @Test
+  void aStepFinishedLostWithItsSocketIsSentAgainWhenTheHostRepeatsTheRunStep() throws Exception {
+    // Production: the StepFinished was accepted by the local socket, the connection went about a
+    // second later and the frame never reached qits-ci. Re-admitted, the host asks again for the
+    // step it still thinks is in flight; ignoring that left the run RUNNING, holding its lease.
+    AtomicBoolean lost = new AtomicBoolean();
+    Host host =
+        host(
+            (h, message) -> {
+              switch (message) {
+                case Hello hello -> {
+                  h.send(new Ack(CiDaemonProtocol.CAPABILITY_VERSION));
+                  if (h.upgrades.get() == 2) {
+                    // CiDaemonRegistry.resume: the in-flight step, again. Its script differs so
+                    // that running it a second time could not pass for the answer.
+                    h.send(new RunStep("c1", 0, "echo again; exit 5", 30, Map.of()));
+                  }
+                }
+                case Initialized i ->
+                    h.send(new RunStep("c1", 0, "echo once; exit 2", 30, Map.of()));
+                case StepFinished f -> h.send(new Close());
+                default -> {}
+              }
+            });
+    host.closeAfterStep = false;
+    host.losesWithTheSocket = m -> m instanceof StepFinished && lost.compareAndSet(false, true);
+
+    int code =
+        runDaemon(tokenEnv(host.url("/ci/daemon")), ready(), 30, 10_000, 10_000)
+            .get(20, TimeUnit.SECONDS);
+    host.awaitDrained();
+
+    assertEquals(ExitCode.OK, code);
+    assertTrue(lost.get(), "the first StepFinished was lost");
+    assertEquals(2, host.upgrades.get(), "one re-dial");
+    List<StepFinished> finished = host.all(StepFinished.class);
+    assertEquals(1, finished.size(), finished::toString);
+    assertEquals(0, finished.getFirst().stepIndex());
+    assertEquals(2, finished.getFirst().exitCode());
+    assertEquals(1, host.receivedOn(2).stream().filter(StepFinished.class::isInstance).count());
+    assertEquals(1, stepsCreated.get(), "the repeat is answered, not run");
+    StringBuilder out = new StringBuilder();
+    host.all(StepChunk.class).forEach(chunk -> out.append(chunk.text()));
+    assertFalse(out.toString().contains("again"), out::toString);
+  }
+
+  /** A shell fragment that blocks until {@code gate} exists. */
+  private static String awaiting(Path gate) {
+    return "while [ ! -e '" + gate + "' ]; do sleep 0.05; done";
+  }
+
+  /**
+   * Create {@code gate} once the daemon has logged a line containing {@code line} — or after ten
+   * seconds regardless, so a daemon that never logs it fails an assertion instead of hanging.
+   */
+  private static void openOnceLogged(List<String> logged, String line, Path gate) {
+    CompletableFuture.runAsync(
+        () -> {
+          long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+          try {
+            while (System.nanoTime() < deadline) {
+              synchronized (logged) {
+                if (logged.stream().anyMatch(l -> l.contains(line))) {
+                  break;
+                }
+              }
+              Thread.sleep(20);
+            }
+            Files.createFile(gate);
+          } catch (Exception e) {
+            throw new IllegalStateException(e);
+          }
+        });
   }
 
   @Test
@@ -2040,6 +2178,12 @@ class DaemonMainTest {
      */
     volatile boolean closeAfterStep = true;
 
+    /**
+     * A frame this matches is lost with its socket: it is neither recorded nor scripted, and the
+     * socket closes under it — a write the daemon's side accepted that never reached qits-ci.
+     */
+    volatile java.util.function.Predicate<CiDaemonMessage> losesWithTheSocket = message -> false;
+
     /** Completes when the daemon's latest socket closes; see {@link #awaitDrained()}. */
     private volatile CompletableFuture<Void> closed = new CompletableFuture<>();
 
@@ -2084,6 +2228,10 @@ class DaemonMainTest {
       ws.textMessageHandler(
           json -> {
             CiDaemonMessage message = CiDaemonCodec.decode(new JsonObject(json).getMap());
+            if (losesWithTheSocket.test(message)) {
+              ws.close();
+              return;
+            }
             if (message instanceof StepFinished && stepFinishedAtNanos == Long.MIN_VALUE) {
               stepFinishedAtNanos = System.nanoTime();
             } else if (message instanceof InitFailed && initFailedAtNanos == Long.MIN_VALUE) {

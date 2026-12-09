@@ -80,6 +80,17 @@ import org.jboss.logging.Logger;
  * after a Continue presents the new run's token. Only a reconnect budget that runs out ends the
  * process, as exit 6.
  *
+ * <p>A {@code StepFinished} the socket accepted is not one the host read either (qits-3556): in
+ * production one was written, the connection dropped a second later with no close frame, and the
+ * frame never arrived. Holding it could not help — the write had succeeded, so nothing knew to —
+ * and re-sending every finished step's result on every re-Ack would flood a host with frames it
+ * mostly has. The host already says which result it lacks: re-admitting the launch, it sends the
+ * {@code RunStep} it still thinks is in flight again. So a repeated {@code RunStep} for a step of
+ * this run that has finished is answered with that step's {@code StepFinished} once more, never
+ * run; the host takes a result for its in-flight step once and ignores any other, so the duplicate
+ * is harmless. A repeat for a step still queued or running stays ignored — its own result is still
+ * coming.
+ *
  * <p><b>A running step is worth re-dialling for until it cannot be running any more</b> (qits-2163).
  * The budget alone ended every step of every target in an edge outage longer than 90 seconds, steps
  * that were healthy and that qits-ci now holds for as long. So while a step runs, or its {@code
@@ -194,10 +205,23 @@ public final class DaemonMain implements ControlSocket.Listener {
   private final AtomicBoolean anyStep = new AtomicBoolean();
 
   /**
-   * Highest {@code stepIndex} accepted; a RunStep at or below it is a replay and is ignored. Back to
-   * -1 when a Continue succeeds, because the next run counts its steps from 0 again.
+   * Highest {@code stepIndex} accepted; a RunStep at or below it is a replay and never runs again —
+   * answered from {@link #finishedSteps} when that step is done, ignored while it is still queued
+   * or running. Back to -1 when a Continue succeeds, because the next run counts its steps from 0
+   * again.
    */
   private int lastStepIndex = -1;
+
+  /**
+   * The {@code StepFinished} of every step of the current run that has finished, by index; under
+   * {@code this}. What a repeated RunStep is answered with, because a written result can still be
+   * lost with its socket (qits-3556). Recorded before the result is first delivered, so a repeat
+   * either finds it here or finds the step unfinished while the first delivery is still to come —
+   * never neither. Cleared with {@link #lastStepIndex} on a Continue: the next run's {@code
+   * RunStep{0}} is a new step, not a repeat of the old run's. One small record per step of one run,
+   * so it is never trimmed.
+   */
+  private final Map<Integer, StepFinished> finishedSteps = new java.util.HashMap<>();
 
   /** Accepted RunSteps not yet finished on the lane; under {@code this}. A Continue needs zero. */
   private int queuedSteps;
@@ -487,6 +511,11 @@ public final class DaemonMain implements ControlSocket.Listener {
     synchronized (this) {
       firstAck = acked.compareAndSet(false, true);
       if (firstAck) {
+        // Logged before the initialization is queued, not after: a scripted or fast worktree's
+        // "worktree ready" otherwise overtook it on the lane and the log read out of order.
+        LOG.infof(
+            "ci-daemon acknowledged by the host (capability %d); preparing the worktree",
+            ack.capabilityVersion());
         endSpan(dialSpan, null);
         // Confirms host→daemon delivery, which Hello never did — see AckReceived's javadoc. Fired
         // before the worktree is made and best-effort. Only for the first Ack: the one a reconnect
@@ -506,11 +535,7 @@ public final class DaemonMain implements ControlSocket.Listener {
     // The only lines a healthy lease's container log carries past "awaiting Ack" — a person
     // reading `docker logs` on one otherwise sees nothing again until the step output starts
     // (qits-2522), which took three healthy builds for hung ones.
-    if (firstAck) {
-      LOG.infof(
-          "ci-daemon acknowledged by the host (capability %d); preparing the worktree",
-          ack.capabilityVersion());
-    } else {
+    if (!firstAck) {
       // A reconnect re-admitting this launch: the worktree already exists, nothing more to prepare.
       LOG.infof("ci-daemon re-acknowledged by the host (capability %d)", ack.capabilityVersion());
     }
@@ -562,6 +587,7 @@ public final class DaemonMain implements ControlSocket.Listener {
 
   /** On the event loop: accept or drop, then queue on the lane. */
   private void onRunStep(RunStep request) {
+    StepFinished answer;
     synchronized (this) {
       if (ending.get()) {
         LOG.infof(
@@ -571,23 +597,38 @@ public final class DaemonMain implements ControlSocket.Listener {
       }
       if (request.stepIndex() <= lastStepIndex) {
         // A host re-admitting this launch after an outage may send a step again. Running it twice
-        // would give one step two results.
-        LOG.infof(
-            "ci-daemon ignored a repeated RunStep %d (%s)",
-            request.stepIndex(), request.correlationId());
-        return;
-      }
-      lastStepIndex = request.stepIndex();
-      queuedSteps++;
-      if (!acked.get()) {
-        // Not on the lane yet: the initialization is not on it either. See beforeAck.
-        LOG.infof(
-            "ci-daemon holding RunStep %d (%s) until the Ack: the worktree is not made yet",
-            request.stepIndex(), request.correlationId());
-        beforeAck.add(request);
+        // would give one step two results; a finished one is answered with the one it has.
+        answer = finishedSteps.get(request.stepIndex());
+        if (answer == null) {
+          LOG.infof(
+              "ci-daemon ignored a repeated RunStep %d (%s)",
+              request.stepIndex(), request.correlationId());
+          return;
+        }
       } else {
-        enqueue(request);
+        answer = null;
+        lastStepIndex = request.stepIndex();
+        queuedSteps++;
+        if (!acked.get()) {
+          // Not on the lane yet: the initialization is not on it either. See beforeAck.
+          LOG.infof(
+              "ci-daemon holding RunStep %d (%s) until the Ack: the worktree is not made yet",
+              request.stepIndex(), request.correlationId());
+          beforeAck.add(request);
+        } else {
+          enqueue(request);
+        }
       }
+    }
+    if (answer != null) {
+      LOG.infof(
+          "ci-daemon answered a repeated RunStep %d (%s) with its result: it already finished",
+          request.stepIndex(), request.correlationId());
+      // Outside this lock, as every other deliver is: the outbox is never taken under it. Through
+      // deliver rather than a bare send, so a socket that drops again holds it like any result.
+      // Like the ignored repeat, it leaves anyStep and continueAnswer as they are.
+      deliver(answer);
+      return;
     }
     anyStep.set(true);
     synchronized (outbox) {
@@ -714,6 +755,7 @@ public final class DaemonMain implements ControlSocket.Listener {
       }
       synchronized (this) {
         lastStepIndex = -1;
+        finishedSteps.clear();
       }
       span.end();
       LOG.infof("ci-daemon worktree ready at %s (%s)", next.sha(), next.branch());
@@ -830,6 +872,11 @@ public final class DaemonMain implements ControlSocket.Listener {
     script.end(why);
     if (why != null && firstFailure == null) {
       firstFailure = "step " + request.stepIndex() + ": " + why;
+    }
+    // Before the first delivery, so a repeated RunStep racing it is answered or ignored, never
+    // neither: see finishedSteps.
+    synchronized (this) {
+      finishedSteps.put(request.stepIndex(), finished);
     }
     // Not the terminal frame any more: the lease goes on to the next RunStep or the Close. It is
     // held through an outage like the chunks before it, and after them.

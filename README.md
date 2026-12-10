@@ -115,7 +115,7 @@ at any stage** — with its credential in one handshake header and its launch id
 
 The token is the run's own and opens exactly what the run may do — it is commissioned when the run
 is claimed and deleted when it closes, so it is not an identity the daemon asserts but a credential
-the edge validates. The token is worth exactly one run; what remains to establish is only *which
+qits-ci's ingress gate validates. The token is worth exactly one run; what remains to establish is only *which
 launch* of that run this container is, and a launch id is not a secret. So the `Hello` this daemon
 sends first names the launch in its `daemonId` field, and qits-ci matches it against the token's
 subject (`CiDaemonRegistry.admitByToken`) rather than against a header.
@@ -127,7 +127,7 @@ A `wss://` url is dialled over TLS against the binary's **own** trust store, nev
 the image is arbitrary and its `/etc/ssl` may be anything. In the native image that store is the
 build JDK's `cacerts`, which GraalVM embeds at build time, and `quarkus.ssl.native=true` in
 `application.properties` is what stops Quarkus substituting a disabled `SSLContext` — that file
-carries the reasoning. The edge's certificate therefore has to chain to a public root.
+carries the reasoning. qits-ci's certificate therefore has to chain to a public root.
 
 
 Capability version 4 (qits-2539; 3 was qits-732, 2 was qits-1541). One lease, one daemon, every
@@ -269,7 +269,7 @@ is what races that window — a large checkout's `worktree remove --force` can i
 used to spend most of the window before the flush ever started (qits-2572). Every other ending after
 initialization removes the worktree too.
 
-A socket that drops after connecting — every lease's does when qits-edge is redeployed — is
+A socket that drops after connecting — every lease's does when qits-ci is redeployed — is
 re-dialled with the same token within `qits.ci.reconnect-budget-ms`. The steps keep running; the
 daemon says `Hello` again on the new socket, and the host's `Ack` releases what the outage held, in
 the order it was produced: an `Initialized` that failed to send, every step's chunks (about 1 MiB,
@@ -353,7 +353,7 @@ but protobuf. No new dependency — the POSTs ride the vertx-core client the soc
 and `quarkus.ssl.native=true` already covers `https`.
 
 **Where.** A step runs on a runner's default docker bridge, outside the swarm, so the platform's
-internal aliases are unreachable; the route is the public edge. The endpoint is resolved once:
+internal aliases are unreachable; the route is qits-observability's own host. The endpoint is resolved once:
 
 | `QITS_CI_TELEMETRY_URL` | Endpoint |
 |---|---|
@@ -365,7 +365,7 @@ internal aliases are unreachable; the route is the public edge. The endpoint is 
 `/v1/logs` and `/v1/traces` are appended. The variable is read raw, not through config, because
 SmallRye reads an empty value as no value and "empty means off" would be lost; the config key
 `qits.ci.telemetry-url` is the fallback when the variable is absent. The bearer is `$QITS_TOKEN`:
-the edge admits it like every platform token, the ingest route asks for no role, and it lives as long
+qits-observability's ingress gate admits it like every platform token, the ingest route asks for no role, and it lives as long
 as the run, so there is nothing to rotate.
 
 **What.**

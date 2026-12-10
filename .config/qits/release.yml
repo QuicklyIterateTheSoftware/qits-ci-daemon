@@ -61,12 +61,17 @@ release-request:
         tarball_auth="--secret id=HTTP_AUTH_TOKEN_$tarball_host,env=QITS_TOKEN"
       fi
       builder="registry.qits.$qits_domain/$QITS_IMAGE_REPOSITORY/graalvmce-musl-builder:jdk-25"
+      # THE TOOLCHAIN REUSES ITS PUBLISHED LAYERS (qits-3560). The builder has no local cache, so
+      # every push of this tag stored the whole toolchain again under new digests. The cache now
+      # travels inline with the pushed image and is read back from the same tag; a missing tag only
+      # means a full build.
       buildctl build --frontend dockerfile.v0 \
         --local context=docker --local dockerfile=docker \
         --opt filename=Dockerfile.musl-builder \
         --opt build-arg:MUSL_URL="$musl_url" \
         --opt build-arg:ZLIB_URL="$zlib_url" \
         $tarball_auth \
+        --import-cache "type=registry,ref=$builder" --export-cache type=inline \
         --output "type=image,name=$builder,push=true"
       # BYTE-IDENTICAL TO THE RELEASE SLOT'S EXPORT. Change one, change the other.
       buildctl build --frontend dockerfile.v0 \
@@ -123,12 +128,14 @@ release:
         tarball_auth="--secret id=HTTP_AUTH_TOKEN_$tarball_host,env=QITS_TOKEN"
       fi
       builder="registry.qits.$qits_domain/$QITS_IMAGE_REPOSITORY/graalvmce-musl-builder:jdk-25"
+      # The toolchain reuses its published layers, as in the release-request slot (qits-3560).
       buildctl build --frontend dockerfile.v0 \
         --local context=docker --local dockerfile=docker \
         --opt filename=Dockerfile.musl-builder \
         --opt build-arg:MUSL_URL="$musl_url" \
         --opt build-arg:ZLIB_URL="$zlib_url" \
         $tarball_auth \
+        --import-cache "type=registry,ref=$builder" --export-cache type=inline \
         --output "type=image,name=$builder,push=true"
       # THE QA PIPELINE'S BUILD, BYTE FOR BYTE.
       buildctl build --frontend dockerfile.v0 \
